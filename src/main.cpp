@@ -30,16 +30,20 @@ constexpr int kFaceHeight = 150;
 constexpr int kScreenWidth = 320;
 constexpr int kScreenHeight = 240;
 constexpr uint16_t kBackground = TFT_BLACK;
-constexpr uint16_t kIce = 0xD6BF;  // Холодный светло-голубой цвет сегментов.
+constexpr uint16_t kIce = 0xD6BF;
+constexpr uint16_t kTimeColor = 0x75FF;  // Светло-синий #70BCFF в RGB565.
 
-enum class Effect { FallingDigit, ColonGlitch, Rainbow, Television, None };
+enum class Effect { FallingDigits, ColonGlitch, Rainbow, Television, None };
 constexpr uint32_t kEffectLengths[] = {2500, 2400, 3600, 2100};
 constexpr int kEffectCount = sizeof(kEffectLengths) / sizeof(kEffectLengths[0]);
+constexpr time_t kEffectQuarterSeconds = 15 * 60;
+constexpr time_t kEffectEndMarginSeconds = 5;
 Effect activeEffect = Effect::None;
 int nextDemoEffect = 0;
 uint32_t effectStartedMs = 0;
-uint32_t effectWaitStartedMs = 0;
-uint32_t effectWaitMs = 0;
+uint32_t demoPauseStartedMs = 0;
+time_t scheduledQuarter = -1;
+time_t effectDue = 0;
 int previousTvHeight = kScreenHeight;
 
 bool hasWifiCredentials() {
@@ -48,7 +52,7 @@ bool hasWifiCredentials() {
 
 // Семь сегментов: верх, верхний правый, нижний правый, низ,
 // нижний левый, верхний левый, середина.
-void drawDigit(int x, int digit, int fall = 0) {
+void drawDigit(int x, int digit, int position, int motionMs) {
   struct Segment { int x, y, width, height; };
   static constexpr Segment shapes[] = {
       {8, 8, 48, 13}, {51, 19, 13, 52}, {51, 78, 13, 52},
@@ -62,19 +66,21 @@ void drawDigit(int x, int digit, int fall = 0) {
   for (int i = 0; i < 7; ++i) {
     if (mask & (1 << i)) {
       const auto &segment = shapes[i];
-      face.fillRoundRect(x + segment.x + fall * (i % 3 - 1) / 8,
-                        segment.y + fall * (i + 5) / 8,
+      const int staggeredMs = max(0, motionMs - (i * 43 + position * 61) % 270);
+      const int fall = staggeredMs * staggeredMs / (6200 + 500 * i);
+      const int drift = fall * ((i * 3 + position * 5) % 7 - 3) / 10;
+      face.fillRoundRect(x + segment.x + drift, segment.y + fall,
                         segment.width, segment.height, 5, TFT_WHITE);
     }
   }
 }
 
-void renderDigits(const struct tm *localTime, int fall = 0) {
+void renderDigits(const struct tm *localTime, int motionMs = 0) {
   face.fillRect(0, 0, kScreenWidth, kFaceHeight, TFT_BLACK);
-  drawDigit(10, localTime ? localTime->tm_hour / 10 : -1);
-  drawDigit(83, localTime ? localTime->tm_hour % 10 : -1);
-  drawDigit(173, localTime ? localTime->tm_min / 10 : -1);
-  drawDigit(246, localTime ? localTime->tm_min % 10 : -1, fall);
+  drawDigit(10, localTime ? localTime->tm_hour / 10 : -1, 0, motionMs);
+  drawDigit(83, localTime ? localTime->tm_hour % 10 : -1, 1, motionMs);
+  drawDigit(173, localTime ? localTime->tm_min / 10 : -1, 2, motionMs);
+  drawDigit(246, localTime ? localTime->tm_min % 10 : -1, 3, motionMs);
 }
 
 void pushFaceRows(int y, int sourceY, int height, uint16_t color = kIce) {
@@ -87,7 +93,7 @@ void pushFaceRows(int y, int sourceY, int height, uint16_t color = kIce) {
 
 void drawTime(const struct tm *localTime) {
   renderDigits(localTime);
-  pushFaceRows(0, 0, kFaceHeight);
+  pushFaceRows(0, 0, kFaceHeight, kTimeColor);
 }
 
 void drawColon(bool visible) {
@@ -96,7 +102,7 @@ void drawColon(bool visible) {
     colon.fillCircle(11, 12, 6, TFT_WHITE);
     colon.fillCircle(11, 56, 6, TFT_WHITE);
   }
-  colon.setBitmapColor(kIce, kBackground);
+  colon.setBitmapColor(kTimeColor, kBackground);
   colon.pushSprite(149, 41);
 }
 
@@ -236,7 +242,7 @@ void drawTelevision(uint32_t elapsed) {
                      previousTop + previousTvHeight - top - height, kBackground);
     // Сжимаем сохранённый кадр пропуском строк, без второго полноэкранного буфера.
     for (int row = 0; row < height; ++row) {
-      pushFaceRows(top + row, row * kScreenHeight / height, 1);
+      pushFaceRows(top + row, row * kScreenHeight / height, 1, kTimeColor);
     }
     display.endWrite();
     previousTvHeight = height;
@@ -250,25 +256,38 @@ void drawTelevision(uint32_t elapsed) {
   if (elapsed < 1150) {
     const int halfWidth = max(2, (1150 - static_cast<int>(elapsed)) * 150 / 500);
     display.drawFastHLine(0, center, kScreenWidth / 2 - halfWidth, kBackground);
-    display.drawFastHLine(kScreenWidth / 2 - halfWidth, center, 2 * halfWidth, kIce);
+    display.drawFastHLine(kScreenWidth / 2 - halfWidth, center, 2 * halfWidth, kTimeColor);
     display.drawFastHLine(kScreenWidth / 2 + halfWidth, center,
                           kScreenWidth / 2 - halfWidth, kBackground);
   } else if (elapsed < 1350) {
     display.drawFastHLine(0, center, kScreenWidth, kBackground);
-    display.fillCircle(kScreenWidth / 2, center, 2, kIce);
+    display.fillCircle(kScreenWidth / 2, center, 2, kTimeColor);
   } else {
     display.fillRect(kScreenWidth / 2 - 2, center - 2, 5, 5, kBackground);
   }
 }
 
-void scheduleEffect(uint32_t nowMs) {
-  effectWaitStartedMs = nowMs;
-  effectWaitMs = CLOCK_EFFECTS_DEMO ? 1500 : random(8L * 3600000, 24L * 3600000);
+bool randomEffectDue(time_t now) {
+  const time_t quarter = now / kEffectQuarterSeconds;
+  const time_t quarterEnd = (quarter + 1) * kEffectQuarterSeconds;
+  if (quarter > scheduledQuarter) {
+    scheduledQuarter = quarter;
+    const time_t available = quarterEnd - now - kEffectEndMarginSeconds;
+    effectDue = available > 0 ? now + random(available) : 0;
+  }
+  // Не повторяем эффект при коррекции часов назад и не догоняем пропущенные интервалы.
+  if (quarter != scheduledQuarter || effectDue == 0 || now < effectDue) {
+    return false;
+  }
+  effectDue = 0;
+  return true;
 }
 
-bool updateEffect(uint32_t nowMs, const struct tm *localTime, bool forecastAvailable) {
+bool updateEffect(uint32_t nowMs, time_t now, const struct tm *localTime, bool forecastAvailable) {
   if (activeEffect == Effect::None) {
-    if ((!CLOCK_EFFECTS_DEMO && !localTime) || nowMs - effectWaitStartedMs < effectWaitMs) {
+    const bool ready = CLOCK_EFFECTS_DEMO ? nowMs - demoPauseStartedMs >= 1500
+                                        : localTime && randomEffectDue(now);
+    if (!ready) {
       return false;
     }
     activeEffect = static_cast<Effect>(CLOCK_EFFECTS_DEMO ? nextDemoEffect : random(kEffectCount));
@@ -285,7 +304,7 @@ bool updateEffect(uint32_t nowMs, const struct tm *localTime, bool forecastAvail
     }
     lastRenderedMinute = -1;
     activeEffect = Effect::None;
-    scheduleEffect(nowMs);
+    demoPauseStartedMs = nowMs;
     return false;
   }
 
@@ -297,24 +316,24 @@ bool updateEffect(uint32_t nowMs, const struct tm *localTime, bool forecastAvail
     drawTelevision(elapsed);
     return true;
   }
-  int fall = 0;
-  if (activeEffect == Effect::FallingDigit) {
+  int motionMs = 0;
+  if (activeEffect == Effect::FallingDigits) {
     // Сегменты падают с ускорением, затем проходят тот же путь обратно.
-    const int motion = min(1050U, elapsed > 1250 ? 2500 - elapsed : elapsed);
-    fall = motion * motion / 7200;
+    const uint32_t duration = kEffectLengths[static_cast<int>(Effect::FallingDigits)];
+    motionMs = min(elapsed, duration - elapsed);
   }
-  renderDigits(digits, fall);
+  renderDigits(digits, motionMs);
   const int shift = activeEffect == Effect::ColonGlitch
       ? static_cast<int>(7 * sinf(elapsed / 120.0f)) : 0;
   face.fillCircle(160 + shift, 53 + shift, 6, TFT_WHITE);
   face.fillCircle(160 - shift, 97 - shift, 6, TFT_WHITE);
   if (activeEffect == Effect::Television) {
     renderFooter(localTime, forecastAvailable);
-    pushFaceRows(0, 0, kScreenHeight);
+    pushFaceRows(0, 0, kScreenHeight, kTimeColor);
   } else if (activeEffect == Effect::Rainbow) {
     drawRainbow(elapsed);
   } else {
-    pushFaceRows(0, 0, kFaceHeight);
+    pushFaceRows(0, 0, kFaceHeight, kTimeColor);
   }
   return true;
 }
@@ -326,7 +345,7 @@ void updateClock() {
   const bool valid = localTime.tm_year + 1900 >= 2024;
   const bool forecastAvailable = hasForecast && valid && now >= forecast.fetchedAt &&
                                  now - forecast.fetchedAt < 3600;
-  if (updateEffect(millis(), valid ? &localTime : nullptr, forecastAvailable)) {
+  if (updateEffect(millis(), now, valid ? &localTime : nullptr, forecastAvailable)) {
     return;
   }
   const time_t minuteKey = valid ? now / 60 : -2;
@@ -390,7 +409,7 @@ void setup() {
   // POSIX TZ: знак смещения обратный привычному; MSK-3 означает UTC+3.
   configTime("MSK-3", "pool.ntp.org", "time.google.com");
   randomSeed(ESP.getCycleCount() ^ micros());
-  scheduleEffect(millis());
+  demoPauseStartedMs = millis();
   updateClock();
 }
 
