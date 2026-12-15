@@ -545,7 +545,7 @@ void updateWeather(uint32_t nowMs) {
 
 void setup() {
   display.init();
-  display.setRotation(1);  // Горизонтально: 320 x 240.
+  display.setRotation(3);  // Горизонтально: 320 x 240.
   display.fillScreen(kBackground);
   face.setColorDepth(1);  // Полный кадр для эффекта телевизора занимает 9,6 КБ ОЗУ.
   face.createSprite(kScreenWidth, kScreenHeight);
