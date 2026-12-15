@@ -1,0 +1,5 @@
+.pio/
+.vscode/
+include/wifi_credentials.h
+wifi.local.ini
+include/wifi_config.generated.h
