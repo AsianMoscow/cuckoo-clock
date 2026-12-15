@@ -29,6 +29,7 @@ bool lastWeatherSucceeded = false;
 bool hasForecast = false;
 bool lastForecastAvailable = false;
 bool footerDirty = false;
+bool wifiLogoVisible = false;
 WeatherForecast forecast = {};
 constexpr int kFaceHeight = 150;
 constexpr int kScreenWidth = 320;
@@ -405,7 +406,40 @@ bool updateEffect(uint32_t nowMs, time_t now, const struct tm *localTime, bool f
   return true;
 }
 
+void showWifiLogo() {
+  if (wifiLogoVisible) return;
+  face.fillSprite(TFT_BLACK);
+  face.drawCircle(150, 88, 34, TFT_WHITE);
+  face.drawCircle(150, 88, 33, TFT_WHITE);
+  face.drawWideLine(150, 88, 150, 67, 4, TFT_WHITE, TFT_BLACK);
+  face.drawWideLine(150, 88, 165, 95, 4, TFT_WHITE, TFT_BLACK);
+  face.fillCircle(150, 88, 3, TFT_WHITE);
+  // Дуги над точкой образуют значок Wi-Fi рядом с циферблатом.
+  for (int radius : {10, 18, 26}) {
+    face.drawArc(191, 71, radius, radius - 2, 135, 225, TFT_WHITE, TFT_BLACK);
+  }
+  face.fillCircle(191, 71, 3, TFT_WHITE);
+  face.setTextDatum(MC_DATUM);
+  face.setTextColor(TFT_WHITE, TFT_BLACK);
+  face.drawString("Cuckoo Clock", kScreenWidth / 2, 159, 4);
+  pushFaceRows(0, 0, kScreenHeight, kTimeColor);
+  wifiLogoVisible = true;
+}
+
 void updateClock() {
+  if (WiFi.status() != WL_CONNECTED) {
+    showWifiLogo();
+    return;
+  }
+  const bool restoringClock = wifiLogoVisible;
+  if (restoringClock) {
+    wifiLogoVisible = false;
+    activeEffect = Effect::None;
+    minuteTransition = false;
+    lastRenderedMinute = -1;
+    footerDirty = true;
+    demoPauseStartedMs = millis();
+  }
   const time_t now = time(nullptr);
   struct tm localTime;
   localtime_r(&now, &localTime);
@@ -415,7 +449,7 @@ void updateClock() {
   const uint32_t nowMs = millis();
   const bool continuous = now >= lastClockSample && now - lastClockSample <= 1;
   lastClockSample = now;
-  if (updateEffect(nowMs, now, valid ? &localTime : nullptr, forecastAvailable)) {
+  if (!restoringClock && updateEffect(nowMs, now, valid ? &localTime : nullptr, forecastAvailable)) {
     minuteTransition = false;
     return;
   }
@@ -494,6 +528,7 @@ void setup() {
   face.createSprite(kScreenWidth, kScreenHeight);
   colon.setColorDepth(1);
   colon.createSprite(22, 76);  // Буфер двоеточия занимает около 210 байт.
+  showWifiLogo();
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
