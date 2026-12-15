@@ -73,6 +73,33 @@ int digitAt(int minuteOfDay, int position) {
   return position % 2 == 0 ? pair / 10 : pair % 10;
 }
 
+// Вершины задаются вдоль и поперёк палочки, чтобы при повороте
+// сохранялись те же острые концы, что и у неподвижной цифры.
+void drawPointedBar(float cx, float cy, float length, float ux, float uy) {
+  constexpr float halfWidth = 6;
+  const float tip = length / 2 - 1;  // Небольшой отступ между концами сегментов.
+  const float shoulder = tip - halfWidth;
+  struct Point { int x, y; };
+  const auto point = [&](float along, float across) -> Point {
+    return {static_cast<int>(lroundf(cx + along * ux - across * uy)),
+            static_cast<int>(lroundf(cy + along * uy + across * ux))};
+  };
+  const Point vertices[] = {
+      point(-tip, 0), point(-shoulder, -halfWidth), point(shoulder, -halfWidth),
+      point(tip, 0), point(shoulder, halfWidth), point(-shoulder, halfWidth),
+  };
+  for (int i = 1; i < 5; ++i) {
+    face.fillTriangle(vertices[0].x, vertices[0].y, vertices[i].x, vertices[i].y,
+                      vertices[i + 1].x, vertices[i + 1].y, TFT_WHITE);
+  }
+}
+
+void drawSegment(int x, int y, const Segment &segment) {
+  const bool vertical = segment.height > segment.width;
+  drawPointedBar(x + segment.width / 2.0f, y + segment.height / 2.0f,
+                 max(segment.width, segment.height), vertical ? 0 : 1, vertical ? 1 : 0);
+}
+
 void drawDigit(int x, int digit, int position, int motionMs) {
   const uint8_t mask = digit < 0 ? 0x40 : segments[digit];
   for (int i = 0; i < 7; ++i) {
@@ -81,8 +108,7 @@ void drawDigit(int x, int digit, int position, int motionMs) {
       const int staggeredMs = max(0, motionMs - (i * 43 + position * 61) % 270);
       const int fall = staggeredMs * staggeredMs / (6200 + 500 * i);
       const int drift = fall * ((i * 3 + position * 5) % 7 - 3) / 10;
-      face.fillRoundRect(x + segment.x + drift, segment.y + fall,
-                        segment.width, segment.height, 5, TFT_WHITE);
+      drawSegment(x + segment.x + drift, segment.y + fall, segment);
     }
   }
 }
@@ -121,13 +147,13 @@ void drawMovingDigit(int x, int oldDigit, int newDigit, float progress) {
     }
     if (startIndex < 0) {
       const int y = -end.height + (end.y + end.height) * progress * progress;
-      face.fillRoundRect(x + end.x, y, end.width, end.height, 5, TFT_WHITE);
+      drawSegment(x + end.x, y, end);
       continue;
     }
     available &= ~(1 << startIndex);
     const Segment &start = shapes[startIndex];
     if (startIndex == i) {
-      face.fillRoundRect(x + end.x, end.y, end.width, end.height, 5, TFT_WHITE);
+      drawSegment(x + end.x, end.y, end);
       continue;
     }
     const float cx = x + (start.x + start.width / 2.0f) * (1 - progress)
@@ -136,18 +162,15 @@ void drawMovingDigit(int x, int oldDigit, int newDigit, float progress) {
                        + (end.y + end.height / 2.0f) * progress;
     const float vertical = (start.height > start.width) * (1 - progress)
                          + (end.height > end.width) * progress;
-    const float radius = 6;
-    const float length = (max(start.width, start.height) * (1 - progress)
-                        + max(end.width, end.height) * progress) / 2 - radius;
-    const float dx = length * cosf(vertical * HALF_PI);
-    const float dy = length * sinf(vertical * HALF_PI);
-    face.drawWideLine(cx - dx, cy - dy, cx + dx, cy + dy, 2 * radius, TFT_WHITE, TFT_BLACK);
+    const float length = max(start.width, start.height) * (1 - progress)
+                       + max(end.width, end.height) * progress;
+    drawPointedBar(cx, cy, length, cosf(vertical * HALF_PI), sinf(vertical * HALF_PI));
   }
   for (int i = 0; i < 7; ++i) {
     if (!(available & (1 << i))) continue;
     const Segment &start = shapes[i];
     const int y = start.y + (kFaceHeight - start.y) * progress * progress;
-    face.fillRoundRect(x + start.x, y, start.width, start.height, 5, TFT_WHITE);
+    drawSegment(x + start.x, y, start);
   }
 }
 
