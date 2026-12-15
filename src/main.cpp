@@ -18,6 +18,10 @@ uint32_t lastReconnectMs = 0;
 uint32_t lastRefreshMs = 0;
 uint32_t lastWeatherAttemptMs = 0;
 time_t lastRenderedMinute = -1;
+time_t lastClockSample = 0;
+constexpr uint32_t kMinuteTransitionMs = 400;
+bool minuteTransition = false;
+uint32_t transitionStartedMs = 0;
 int lastRenderedDate = -1;
 int lastColonVisible = -1;
 bool weatherAttempted = false;
@@ -52,16 +56,23 @@ bool hasWifiCredentials() {
 
 // Семь сегментов: верх, верхний правый, нижний правый, низ,
 // нижний левый, верхний левый, середина.
-void drawDigit(int x, int digit, int position, int motionMs) {
-  struct Segment { int x, y, width, height; };
-  static constexpr Segment shapes[] = {
+struct Segment { int x, y, width, height; };
+constexpr Segment shapes[] = {
       {8, 8, 48, 13}, {51, 19, 13, 52}, {51, 78, 13, 52},
       {8, 128, 48, 13}, {0, 78, 13, 52}, {0, 19, 13, 52}, {8, 68, 48, 13},
   };
-  static const uint8_t segments[10] = {
+constexpr uint8_t segments[10] = {
       0x3F, 0x06, 0x5B, 0x4F, 0x66,
       0x6D, 0x7D, 0x07, 0x7F, 0x6F,
   };
+constexpr int digitX[] = {10, 83, 173, 246};
+
+int digitAt(int minuteOfDay, int position) {
+  const int pair = position < 2 ? minuteOfDay / 60 : minuteOfDay % 60;
+  return position % 2 == 0 ? pair / 10 : pair % 10;
+}
+
+void drawDigit(int x, int digit, int position, int motionMs) {
   const uint8_t mask = digit < 0 ? 0x40 : segments[digit];
   for (int i = 0; i < 7; ++i) {
     if (mask & (1 << i)) {
@@ -77,10 +88,66 @@ void drawDigit(int x, int digit, int position, int motionMs) {
 
 void renderDigits(const struct tm *localTime, int motionMs = 0) {
   face.fillRect(0, 0, kScreenWidth, kFaceHeight, TFT_BLACK);
-  drawDigit(10, localTime ? localTime->tm_hour / 10 : -1, 0, motionMs);
-  drawDigit(83, localTime ? localTime->tm_hour % 10 : -1, 1, motionMs);
-  drawDigit(173, localTime ? localTime->tm_min / 10 : -1, 2, motionMs);
-  drawDigit(246, localTime ? localTime->tm_min % 10 : -1, 3, motionMs);
+  for (int i = 0; i < 4; ++i) {
+    const int digit = localTime ? digitAt(localTime->tm_hour * 60 + localTime->tm_min, i) : -1;
+    drawDigit(digitX[i], digit, i, motionMs);
+  }
+}
+
+void drawMovingDigit(int x, int oldDigit, int newDigit, float progress) {
+  const uint8_t oldMask = segments[oldDigit];
+  const uint8_t newMask = segments[newDigit];
+  uint8_t available = oldMask & ~newMask;
+  for (int i = 0; i < 7; ++i) {
+    if (!(newMask & (1 << i))) continue;
+    const Segment &end = shapes[i];
+    int startIndex = -1;
+    if (oldMask & (1 << i)) {
+      startIndex = i;
+    } else {
+      // Берём ближайшую свободную палочку этой цифры.
+      int bestDistance = INT_MAX;
+      for (int j = 0; j < 7; ++j) {
+        if (!(available & (1 << j))) continue;
+        const int dx = end.x - shapes[j].x;
+        const int dy = end.y - shapes[j].y;
+        const int distance = dx * dx + dy * dy;
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          startIndex = j;
+        }
+      }
+    }
+    if (startIndex < 0) {
+      const int y = -end.height + (end.y + end.height) * progress * progress;
+      face.fillRoundRect(x + end.x, y, end.width, end.height, 5, TFT_WHITE);
+      continue;
+    }
+    available &= ~(1 << startIndex);
+    const Segment &start = shapes[startIndex];
+    if (startIndex == i) {
+      face.fillRoundRect(x + end.x, end.y, end.width, end.height, 5, TFT_WHITE);
+      continue;
+    }
+    const float cx = x + (start.x + start.width / 2.0f) * (1 - progress)
+                       + (end.x + end.width / 2.0f) * progress;
+    const float cy = (start.y + start.height / 2.0f) * (1 - progress)
+                       + (end.y + end.height / 2.0f) * progress;
+    const float vertical = (start.height > start.width) * (1 - progress)
+                         + (end.height > end.width) * progress;
+    const float radius = 6;
+    const float length = (max(start.width, start.height) * (1 - progress)
+                        + max(end.width, end.height) * progress) / 2 - radius;
+    const float dx = length * cosf(vertical * HALF_PI);
+    const float dy = length * sinf(vertical * HALF_PI);
+    face.drawWideLine(cx - dx, cy - dy, cx + dx, cy + dy, 2 * radius, TFT_WHITE, TFT_BLACK);
+  }
+  for (int i = 0; i < 7; ++i) {
+    if (!(available & (1 << i))) continue;
+    const Segment &start = shapes[i];
+    const int y = start.y + (kFaceHeight - start.y) * progress * progress;
+    face.fillRoundRect(x + start.x, y, start.width, start.height, 5, TFT_WHITE);
+  }
 }
 
 void pushFaceRows(int y, int sourceY, int height, uint16_t color = kIce) {
@@ -345,7 +412,11 @@ void updateClock() {
   const bool valid = localTime.tm_year + 1900 >= 2024;
   const bool forecastAvailable = hasForecast && valid && now >= forecast.fetchedAt &&
                                  now - forecast.fetchedAt < 3600;
-  if (updateEffect(millis(), now, valid ? &localTime : nullptr, forecastAvailable)) {
+  const uint32_t nowMs = millis();
+  const bool continuous = now >= lastClockSample && now - lastClockSample <= 1;
+  lastClockSample = now;
+  if (updateEffect(nowMs, now, valid ? &localTime : nullptr, forecastAvailable)) {
+    minuteTransition = false;
     return;
   }
   const time_t minuteKey = valid ? now / 60 : -2;
@@ -353,11 +424,35 @@ void updateClock() {
 
   const bool minuteChanged = minuteKey != lastRenderedMinute;
   if (minuteChanged) {
-    drawTime(valid ? &localTime : nullptr);
+    minuteTransition = valid && continuous && lastRenderedMinute >= 0 &&
+                       minuteKey == lastRenderedMinute + 1;
+    transitionStartedMs = nowMs;
     lastRenderedMinute = minuteKey;
   }
   const bool colonVisible = valid && (localTime.tm_sec % 2 == 0);
-  if (minuteChanged || static_cast<int>(colonVisible) != lastColonVisible) {
+  const uint32_t elapsed = nowMs - transitionStartedMs;
+  if (minuteTransition && continuous && elapsed < kMinuteTransitionMs) {
+    const int next = localTime.tm_hour * 60 + localTime.tm_min;
+    const int previous = (next + 1439) % 1440;
+    face.setViewport(0, 0, kScreenWidth, kFaceHeight);
+    face.fillRect(0, 0, kScreenWidth, kFaceHeight, TFT_BLACK);
+    for (int i = 0; i < 4; ++i) {
+      drawMovingDigit(digitX[i], digitAt(previous, i), digitAt(next, i),
+                      static_cast<float>(elapsed) / kMinuteTransitionMs);
+    }
+    face.resetViewport();
+    if (colonVisible) {
+      face.fillCircle(160, 53, 6, TFT_WHITE);
+      face.fillCircle(160, 97, 6, TFT_WHITE);
+    }
+    pushFaceRows(0, 0, kFaceHeight, kTimeColor);
+    lastColonVisible = colonVisible;
+  } else if (minuteChanged || minuteTransition) {
+    minuteTransition = false;
+    drawTime(valid ? &localTime : nullptr);
+    drawColon(colonVisible);
+    lastColonVisible = colonVisible;
+  } else if (static_cast<int>(colonVisible) != lastColonVisible) {
     drawColon(colonVisible);
     lastColonVisible = colonVisible;
   }
@@ -424,7 +519,7 @@ void loop() {
     lastRefreshMs = now;
     updateClock();
   }
-  if (activeEffect == Effect::None) {
+  if (activeEffect == Effect::None && !minuteTransition) {
     updateWeather(now);
   }
 }
