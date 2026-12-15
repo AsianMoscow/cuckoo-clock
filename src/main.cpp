@@ -2,6 +2,7 @@
 #include <ESP8266WiFi.h>
 #include <TFT_eSPI.h>
 #include <time.h>
+#include "weather.h"
 #include "wifi_config.generated.h"
 
 namespace {
@@ -11,15 +12,23 @@ TFT_eSprite face(&display);
 TFT_eSprite colon(&display);
 constexpr uint32_t kReconnectIntervalMs = 15000;
 constexpr uint32_t kRefreshIntervalMs = 200;
+constexpr uint32_t kWeatherRefreshMs = 30UL * 60UL * 1000UL;
+constexpr uint32_t kWeatherRetryMs = 60UL * 1000UL;
 uint32_t lastReconnectMs = 0;
 uint32_t lastRefreshMs = 0;
+uint32_t lastWeatherAttemptMs = 0;
 time_t lastRenderedMinute = -1;
 int lastRenderedDate = -1;
 int lastColonVisible = -1;
+bool weatherAttempted = false;
+bool lastWeatherSucceeded = false;
+bool hasForecast = false;
+bool lastForecastAvailable = false;
+bool footerDirty = false;
+WeatherForecast forecast = {};
 constexpr int kFaceHeight = 150;
-constexpr uint16_t kBackground = 0xFFDD;  // Тёплый светлый фон.
-constexpr uint16_t kOrange = 0xDBAA;      // RGB565 для #D97757 (Claude).
-constexpr uint16_t kBlue = 0x22B4;        // RGB565 для #2456A6.
+constexpr uint16_t kBackground = TFT_BLACK;
+constexpr uint16_t kIce = 0xD6BF;  // Холодный светло-голубой цвет сегментов.
 
 bool hasWifiCredentials() {
   return WIFI_SSID[0] != '\0';
@@ -48,7 +57,7 @@ void drawTime(const struct tm *localTime) {
   drawDigit(83, localTime ? localTime->tm_hour % 10 : -1);
   drawDigit(173, localTime ? localTime->tm_min / 10 : -1);
   drawDigit(246, localTime ? localTime->tm_min % 10 : -1);
-  face.setBitmapColor(kOrange, kBackground);
+  face.setBitmapColor(kIce, kBackground);
   face.pushSprite(0, 0);
 }
 
@@ -58,21 +67,78 @@ void drawColon(bool visible) {
     colon.fillCircle(11, 12, 6, TFT_WHITE);
     colon.fillCircle(11, 56, 6, TFT_WHITE);
   }
-  colon.setBitmapColor(kOrange, kBackground);
+  colon.setBitmapColor(kIce, kBackground);
   colon.pushSprite(149, 41);
 }
 
-void drawDate(const struct tm *localTime) {
-  char text[11] = "-- -- ----";
+void drawSun(int x, int y) {
+  face.drawCircle(x, y, 8, TFT_WHITE);
+  face.drawLine(x - 13, y, x - 11, y, TFT_WHITE);
+  face.drawLine(x + 11, y, x + 13, y, TFT_WHITE);
+  face.drawLine(x, y - 13, x, y - 11, TFT_WHITE);
+  face.drawLine(x, y + 11, x, y + 13, TFT_WHITE);
+  face.drawLine(x - 10, y - 10, x - 8, y - 8, TFT_WHITE);
+  face.drawLine(x + 8, y - 8, x + 10, y - 10, TFT_WHITE);
+  face.drawLine(x - 10, y + 10, x - 8, y + 8, TFT_WHITE);
+  face.drawLine(x + 8, y + 8, x + 10, y + 10, TFT_WHITE);
+}
+
+void drawCloud(int x, int y) {
+  face.fillCircle(x - 6, y, 7, TFT_WHITE);
+  face.fillCircle(x + 3, y - 4, 9, TFT_WHITE);
+  face.fillCircle(x + 11, y + 1, 6, TFT_WHITE);
+  face.fillRoundRect(x - 13, y, 30, 8, 3, TFT_WHITE);
+}
+
+void drawWeatherIcon(int x, int y, uint8_t code) {
+  if (code <= 1) {
+    drawSun(x, y);
+  } else if (code == 2) {
+    drawSun(x - 6, y - 6);
+    drawCloud(x + 4, y + 5);
+  } else {
+    drawCloud(x, y - 3);
+    if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {
+      face.drawLine(x - 8, y + 9, x - 11, y + 16, TFT_WHITE);
+      face.drawLine(x, y + 9, x - 3, y + 16, TFT_WHITE);
+      face.drawLine(x + 8, y + 9, x + 5, y + 16, TFT_WHITE);
+    } else if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
+      face.fillCircle(x - 8, y + 13, 2, TFT_WHITE);
+      face.fillCircle(x, y + 16, 2, TFT_WHITE);
+      face.fillCircle(x + 8, y + 13, 2, TFT_WHITE);
+    } else if (code >= 95) {
+      face.drawLine(x + 2, y + 7, x - 4, y + 16, TFT_WHITE);
+      face.drawLine(x - 4, y + 16, x + 1, y + 14, TFT_WHITE);
+      face.drawLine(x + 1, y + 14, x - 3, y + 21, TFT_WHITE);
+    }
+  }
+}
+
+void drawFooter(const struct tm *localTime, bool forecastAvailable) {
+  char text[11] = "--/--/----";
   if (localTime) {
     strftime(text, sizeof(text), "%d/%m/%Y", localTime);
   }
   face.fillSprite(TFT_BLACK);
-  face.setFreeFont(&FreeSansBold18pt7b);
   face.setTextDatum(MC_DATUM);
   face.setTextColor(TFT_WHITE, TFT_BLACK);
-  face.drawString(text, 160, 45);
-  face.setBitmapColor(kBlue, kBackground);
+  face.drawString("+1h", 260, 17, 2);
+
+  face.setFreeFont(&FreeSansBold12pt7b);
+  face.setTextDatum(ML_DATUM);
+  face.drawString(text, 8, 48);
+  if (forecastAvailable) {
+    drawWeatherIcon(196, 50, forecast.code);
+    char temperature[5];
+    snprintf(temperature, sizeof(temperature), "%+d", forecast.temperatureC);
+    face.drawString(temperature, 223, 50);
+    const int degreeX = 223 + face.textWidth(temperature) + 4;
+    face.drawCircle(degreeX, 39, 3, TFT_WHITE);
+    face.drawString("C", degreeX + 6, 50);
+  } else {
+    face.drawString("--", 224, 50);
+  }
+  face.setBitmapColor(kIce, kBackground);
   face.pushSprite(0, 150);
 }
 
@@ -94,10 +160,34 @@ void updateClock() {
     drawColon(colonVisible);
     lastColonVisible = colonVisible;
   }
-  if (dateKey != lastRenderedDate) {
-    drawDate(valid ? &localTime : nullptr);
+  const bool forecastAvailable = hasForecast && valid && now >= forecast.fetchedAt &&
+                                 now - forecast.fetchedAt < 3600;
+  if (dateKey != lastRenderedDate || footerDirty ||
+      forecastAvailable != lastForecastAvailable) {
+    drawFooter(valid ? &localTime : nullptr, forecastAvailable);
     lastRenderedDate = dateKey;
+    lastForecastAvailable = forecastAvailable;
+    footerDirty = false;
   }
+}
+
+void updateWeather(uint32_t nowMs) {
+  const time_t now = time(nullptr);
+  if (WiFi.status() != WL_CONNECTED || now < 1704067200 ||
+      (weatherAttempted &&
+       nowMs - lastWeatherAttemptMs < (lastWeatherSucceeded ? kWeatherRefreshMs : kWeatherRetryMs))) {
+    return;
+  }
+  weatherAttempted = true;
+  lastWeatherAttemptMs = nowMs;
+  WeatherForecast next;
+  lastWeatherSucceeded = fetchWeatherForecast(now, next);
+  if (lastWeatherSucceeded) {
+    forecast = next;
+    hasForecast = true;
+    footerDirty = true;
+  }
+  updateClock();
 }
 
 }  // namespace
@@ -133,4 +223,5 @@ void loop() {
     lastRefreshMs = now;
     updateClock();
   }
+  updateWeather(now);
 }
