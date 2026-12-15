@@ -13,6 +13,7 @@ TFT_eSprite face(&display);
 TFT_eSprite colon(&display);
 constexpr uint32_t kReconnectIntervalMs = 15000;
 constexpr uint32_t kRefreshIntervalMs = 50;
+constexpr uint32_t kAnimationRefreshMs = 33;
 constexpr uint32_t kWeatherRefreshMs = 30UL * 60UL * 1000UL;
 constexpr uint32_t kWeatherRetryMs = 60UL * 1000UL;
 uint32_t lastReconnectMs = 0;
@@ -20,7 +21,8 @@ uint32_t lastRefreshMs = 0;
 uint32_t lastWeatherAttemptMs = 0;
 time_t lastRenderedMinute = -1;
 time_t lastClockSample = 0;
-constexpr uint32_t kMinuteTransitionMs = 400;
+constexpr uint32_t kMinuteTransitionMs = 520;
+constexpr uint32_t kMinuteStaggerMs = 25;
 bool minuteTransition = false;
 uint32_t transitionStartedMs = 0;
 int lastRenderedDate = -1;
@@ -41,7 +43,12 @@ constexpr uint16_t kIce = 0xD6BF;
 constexpr uint16_t kTimeColor = 0x75FF;  // Светло-синий #70BCFF в RGB565.
 
 enum class Effect { FallingDigits, ColonGlitch, Rainbow, Television, None };
-constexpr uint32_t kEffectLengths[] = {2500, 2400, 3600, 2100};
+constexpr uint32_t kTvCollapseMs = 600;
+constexpr uint32_t kTvLineMs = 400;
+constexpr uint32_t kTvDotMs = 180;
+constexpr uint32_t kTvExpandMs = 720;
+constexpr uint32_t kTvDurationMs = kTvCollapseMs + kTvLineMs + kTvDotMs + kTvExpandMs;
+constexpr uint32_t kEffectLengths[] = {2500, 2400, 3600, kTvDurationMs};
 constexpr int kEffectCount = sizeof(kEffectLengths) / sizeof(kEffectLengths[0]);
 constexpr time_t kEffectQuarterSeconds = 15 * 60;
 constexpr time_t kEffectEndMarginSeconds = 5;
@@ -52,6 +59,7 @@ uint32_t demoPauseStartedMs = 0;
 time_t scheduledQuarter = -1;
 time_t effectDue = 0;
 int previousTvHeight = kScreenHeight;
+bool tvExpandCleared = false;
 
 bool hasWifiCredentials() {
   return WIFI_SSID[0] != '\0';
@@ -73,6 +81,29 @@ constexpr int digitX[] = {10, 83, 173, 246};
 int digitAt(int minuteOfDay, int position) {
   const int pair = position < 2 ? minuteOfDay / 60 : minuteOfDay % 60;
   return position % 2 == 0 ? pair / 10 : pair % 10;
+}
+
+float clamp01(float value) {
+  return value < 0 ? 0 : (value > 1 ? 1 : value);
+}
+
+float easeInOut(float value) {
+  return value * value * (3 - 2 * value);
+}
+
+float easeOutCubic(float value) {
+  const float inverse = 1 - value;
+  return 1 - inverse * inverse * inverse;
+}
+
+uint32_t glitchHash(uint32_t step, uint32_t salt) {
+  uint32_t value = step * 0x9E3779B1u + salt * 0x85EBCA6Bu;
+  value ^= value >> 16;
+  value *= 0x7FEB352Du;
+  value ^= value >> 15;
+  value *= 0x846CA68Bu;
+  value ^= value >> 16;
+  return value;
 }
 
 // Вершины задаются вдоль и поперёк палочки, чтобы при повороте
@@ -115,11 +146,11 @@ void drawDigit(int x, int digit, int position, int motionMs) {
   }
 }
 
-void renderDigits(const struct tm *localTime, int motionMs = 0) {
+void renderDigits(const struct tm *localTime, int motionMs = 0, const int *xOffsets = nullptr) {
   face.fillRect(0, 0, kScreenWidth, kFaceHeight, TFT_BLACK);
   for (int i = 0; i < 4; ++i) {
     const int digit = localTime ? digitAt(localTime->tm_hour * 60 + localTime->tm_min, i) : -1;
-    drawDigit(digitX[i], digit, i, motionMs);
+    drawDigit(digitX[i] + (xOffsets ? xOffsets[i] : 0), digit, i, motionMs);
   }
 }
 
@@ -158,14 +189,15 @@ void drawMovingDigit(int x, int oldDigit, int newDigit, float progress) {
       drawSegment(x + end.x, end.y, end);
       continue;
     }
-    const float cx = x + (start.x + start.width / 2.0f) * (1 - progress)
-                       + (end.x + end.width / 2.0f) * progress;
-    const float cy = (start.y + start.height / 2.0f) * (1 - progress)
-                       + (end.y + end.height / 2.0f) * progress;
-    const float vertical = (start.height > start.width) * (1 - progress)
-                         + (end.height > end.width) * progress;
-    const float length = max(start.width, start.height) * (1 - progress)
-                       + max(end.width, end.height) * progress;
+    const float eased = easeInOut(progress);
+    const float cx = x + (start.x + start.width / 2.0f) * (1 - eased)
+                       + (end.x + end.width / 2.0f) * eased;
+    const float cy = (start.y + start.height / 2.0f) * (1 - eased)
+                       + (end.y + end.height / 2.0f) * eased;
+    const float vertical = (start.height > start.width) * (1 - eased)
+                         + (end.height > end.width) * eased;
+    const float length = max(start.width, start.height) * (1 - eased)
+                       + max(end.width, end.height) * eased;
     drawPointedBar(cx, cy, length, cosf(vertical * HALF_PI), sinf(vertical * HALF_PI));
   }
   for (int i = 0; i < 7; ++i) {
@@ -182,6 +214,56 @@ void pushFaceRows(int y, int sourceY, int height, uint16_t color = kIce) {
   if (pixels) {
     display.pushImage(0, y, kScreenWidth, height, pixels + sourceY * (kScreenWidth / 8), false);
   }
+}
+
+void renderFallingDigits(const struct tm *localTime, uint32_t elapsed) {
+  constexpr uint32_t kFallMs = 1000;
+  constexpr uint32_t kPauseEndMs = 1150;
+  constexpr uint32_t kAssembleMs = 1100;
+  constexpr uint32_t kAssembleStaggerMs = 150;
+  constexpr float kFallDistance = kFaceHeight + 70.0f;
+  face.setViewport(0, 0, kScreenWidth, kFaceHeight);
+  face.fillRect(0, 0, kScreenWidth, kFaceHeight, TFT_BLACK);
+  const int minuteOfDay = localTime->tm_hour * 60 + localTime->tm_min;
+  if (elapsed < kPauseEndMs) {
+    if (elapsed < kFallMs) {
+      constexpr uint32_t kFallStaggerMs = 22;
+      for (int position = 0; position < 4; ++position) {
+        const uint8_t mask = segments[digitAt(minuteOfDay, position)];
+        for (int i = 0; i < 7; ++i) {
+          if (!(mask & (1 << i))) continue;
+          const uint32_t delay = ((position * 3 + i) % 7) * kFallStaggerMs;
+          const float u = clamp01((static_cast<float>(elapsed) - delay) /
+                                  static_cast<float>(kFallMs - 6 * kFallStaggerMs));
+          const float fall = kFallDistance * u * u;
+          const Segment &seg = shapes[i];
+          const int drift = static_cast<int>(
+              fall * ((position * 3 + i * 5) % 7 - 3) / 10.0f);
+          drawSegment(digitX[position] + seg.x + drift,
+                      seg.y + static_cast<int>(fall), seg);
+        }
+      }
+    }
+  } else {
+    const uint32_t rel = elapsed - kPauseEndMs;
+    for (int position = 0; position < 4; ++position) {
+      const uint8_t mask = segments[digitAt(minuteOfDay, position)];
+      for (int i = 0; i < 7; ++i) {
+        if (!(mask & (1 << i))) continue;
+        const Segment &seg = shapes[i];
+        const uint32_t delay = ((position * 2 + i * 3) % 7) * (kAssembleStaggerMs / 6);
+        const float u = clamp01((static_cast<float>(rel) - delay) /
+                                static_cast<float>(kAssembleMs));
+        const float startOffset = -static_cast<float>(seg.y + seg.height + 6);
+        const int y = seg.y + static_cast<int>(lroundf(startOffset * (1 - easeOutCubic(u))));
+        drawSegment(digitX[position] + seg.x, y, seg);
+      }
+    }
+  }
+  face.fillCircle(160, 53, 6, TFT_WHITE);
+  face.fillCircle(160, 97, 6, TFT_WHITE);
+  face.resetViewport();
+  pushFaceRows(0, 0, kFaceHeight, kTimeColor);
 }
 
 void drawTime(const struct tm *localTime) {
@@ -242,6 +324,11 @@ void drawWeatherIcon(int x, int y, uint8_t code) {
   }
 }
 
+constexpr int kWeekdayScale = 2;
+constexpr int kWeekdayGlyphWidth = 5 * kWeekdayScale;
+constexpr int kWeekdayAdvance = 6 * kWeekdayScale;
+constexpr int kWeekdayWidth = kWeekdayAdvance + kWeekdayGlyphWidth;
+
 void drawWeekday(int x, int centerY, int weekday) {
   enum Glyph { Pe, En, Ve, Te, Es, Er, Che, Be };
   static constexpr uint8_t glyphs[][7] = {
@@ -258,7 +345,7 @@ void drawWeekday(int x, int centerY, int weekday) {
   static constexpr Glyph weekdays[][2] = {
       {Ve, Es}, {Pe, En}, {Ve, Te}, {Es, Er}, {Che, Te}, {Pe, Te}, {Es, Be},
   };
-  constexpr int scale = 2;
+  constexpr int scale = kWeekdayScale;
   for (Glyph glyph : weekdays[weekday]) {
     for (int row = 0; row < 7; ++row) {
       for (int column = 0; column < 5; ++column) {
@@ -284,20 +371,29 @@ void renderFooter(const struct tm *localTime, bool forecastAvailable) {
   face.setTextDatum(ML_DATUM);
   constexpr int dateX = 8;
   constexpr int dateY = 48;
+  constexpr int weatherIconX = 196;
+  constexpr int weatherIconY = 50;
+  constexpr int weatherTextX = 223;
+  constexpr int weatherTextY = 50;
+  constexpr int degreeOffsetY = -11;
   const int dateWidth = face.drawString(text, dateX, dateY);
   if (localTime) {
-    drawWeekday(dateX + dateWidth + 7, dateY, localTime->tm_wday);
+    constexpr int weatherIconRadius = 13;
+    constexpr int gapBeforeIcon = 5;
+    const int maxWeekdayX = weatherIconX - weatherIconRadius - gapBeforeIcon - kWeekdayWidth;
+    const int weekdayX = min(dateX + dateWidth + 7, maxWeekdayX);
+    drawWeekday(weekdayX, dateY, localTime->tm_wday);
   }
   if (forecastAvailable) {
-    drawWeatherIcon(196, 50, forecast.code);
+    drawWeatherIcon(weatherIconX, weatherIconY, forecast.code);
     char temperature[5];
     snprintf(temperature, sizeof(temperature), "%+d", forecast.temperatureC);
-    face.drawString(temperature, 223, 50);
-    const int degreeX = 223 + face.textWidth(temperature) + 4;
-    face.drawCircle(degreeX, 39, 3, TFT_WHITE);
-    face.drawString("C", degreeX + 6, 50);
+    face.drawString(temperature, weatherTextX, weatherTextY);
+    const int degreeX = weatherTextX + face.textWidth(temperature) + 4;
+    face.drawCircle(degreeX, weatherTextY + degreeOffsetY, 3, TFT_WHITE);
+    face.drawString("C", degreeX + 6, weatherTextY);
   } else {
-    face.drawString("--", 224, 50);
+    face.drawString("--", weatherTextX + 1, weatherTextY);
   }
   face.resetViewport();
 }
@@ -314,7 +410,7 @@ void drawRainbow(uint32_t elapsed) {
   constexpr int colorCount = sizeof(colors) / sizeof(colors[0]);
   // Один цвет на полосу монохромного кадра; чёрный фон остаётся на месте.
   constexpr int bandHeight = kFaceHeight / colorCount;
-  const int offset = (elapsed / 40) % kFaceHeight;
+  const int offset = (elapsed / 30) % kFaceHeight;
   for (int y = 0; y < kFaceHeight;) {
     const int position = (y + offset) % kFaceHeight;
     const int height = min(kFaceHeight - y, bandHeight - position % bandHeight);
@@ -323,41 +419,73 @@ void drawRainbow(uint32_t elapsed) {
   }
 }
 
+void pushFaceRowsScaled(int top, int height) {
+  constexpr int kChunkRows = 32;
+  constexpr int kStride = kScreenWidth / 8;
+  static uint8_t chunk[kStride * kChunkRows];
+  const auto *source = static_cast<const uint8_t *>(face.getPointer());
+  if (!source) return;
+  display.setBitmapColor(kTimeColor, kBackground);
+  // Сжимаем сохранённый кадр в небольшие пачки строк, чтобы не занимать второй полный буфер.
+  for (int startRow = 0; startRow < height; startRow += kChunkRows) {
+    const int rows = min(kChunkRows, height - startRow);
+    for (int row = 0; row < rows; ++row) {
+      const int sourceRow = (startRow + row) * kScreenHeight / height;
+      memcpy(chunk + row * kStride, source + sourceRow * kStride, kStride);
+    }
+    display.pushImage(0, top + startRow, kScreenWidth, rows, chunk, false);
+  }
+}
+
 void drawTelevision(uint32_t elapsed) {
   constexpr int center = kScreenHeight / 2;
-  if (elapsed < 650) {
-    const int height = max(2, kScreenHeight - static_cast<int>(elapsed) * kScreenHeight / 650);
+  if (elapsed < kTvCollapseMs) {
+    const int height = max(2, kScreenHeight -
+        static_cast<int>(elapsed) * kScreenHeight / static_cast<int>(kTvCollapseMs));
     const int top = (kScreenHeight - height) / 2;
     const int previousTop = (kScreenHeight - previousTvHeight) / 2;
-    display.startWrite();
-    display.fillRect(0, previousTop, kScreenWidth, top - previousTop, kBackground);
-    display.fillRect(0, top + height, kScreenWidth,
-                     previousTop + previousTvHeight - top - height, kBackground);
-    // Сжимаем сохранённый кадр пропуском строк, без второго полноэкранного буфера.
-    for (int row = 0; row < height; ++row) {
-      pushFaceRows(top + row, row * kScreenHeight / height, 1, kTimeColor);
+    const int previousBottom = previousTop + previousTvHeight;
+    const int bottom = top + height;
+    if (top > previousTop) {
+      display.fillRect(0, previousTop, kScreenWidth, top - previousTop, kBackground);
     }
-    display.endWrite();
+    if (previousBottom > bottom) {
+      display.fillRect(0, bottom, kScreenWidth, previousBottom - bottom, kBackground);
+    }
+    pushFaceRowsScaled(top, height);
     previousTvHeight = height;
     return;
   }
 
-  if (previousTvHeight != 0) {
-    display.fillScreen(kBackground);
-    previousTvHeight = 0;
-  }
-  if (elapsed < 1150) {
-    const int halfWidth = max(2, (1150 - static_cast<int>(elapsed)) * 150 / 500);
-    display.drawFastHLine(0, center, kScreenWidth / 2 - halfWidth, kBackground);
+  if (elapsed < kTvCollapseMs + kTvLineMs) {
+    if (previousTvHeight != 0) {
+      display.fillScreen(kBackground);
+      previousTvHeight = 0;
+    }
+    const uint32_t lineElapsed = elapsed - kTvCollapseMs;
+    const int halfWidth = max(2, static_cast<int>(kTvLineMs - lineElapsed) * 150 /
+                                 static_cast<int>(kTvLineMs));
+    display.drawFastHLine(0, center, kScreenWidth, kBackground);
     display.drawFastHLine(kScreenWidth / 2 - halfWidth, center, 2 * halfWidth, kTimeColor);
-    display.drawFastHLine(kScreenWidth / 2 + halfWidth, center,
-                          kScreenWidth / 2 - halfWidth, kBackground);
-  } else if (elapsed < 1350) {
+    return;
+  }
+
+  if (elapsed < kTvCollapseMs + kTvLineMs + kTvDotMs) {
     display.drawFastHLine(0, center, kScreenWidth, kBackground);
     display.fillCircle(kScreenWidth / 2, center, 2, kTimeColor);
-  } else {
-    display.fillRect(kScreenWidth / 2 - 2, center - 2, 5, 5, kBackground);
+    return;
   }
+
+  if (!tvExpandCleared) {
+    display.fillRect(kScreenWidth / 2 - 2, center - 2, 5, 5, kBackground);
+    tvExpandCleared = true;
+  }
+  const uint32_t expandElapsed = elapsed - (kTvCollapseMs + kTvLineMs + kTvDotMs);
+  const float progress = clamp01(static_cast<float>(expandElapsed) /
+                                 static_cast<float>(kTvExpandMs));
+  const int height = 2 + static_cast<int>(
+      lroundf((kScreenHeight - 2) * easeOutCubic(progress)));
+  pushFaceRowsScaled((kScreenHeight - height) / 2, height);
 }
 
 bool randomEffectDue(time_t now) {
@@ -376,6 +504,31 @@ bool randomEffectDue(time_t now) {
   return true;
 }
 
+struct GlitchState {
+  int digitX[4];
+  int topX, topY, bottomX, bottomY;
+  bool topVisible, bottomVisible;
+};
+
+GlitchState glitchAt(uint32_t elapsed) {
+  constexpr uint32_t kStepMs = 110;
+  const uint32_t step = elapsed / kStepMs;
+  GlitchState state = {};
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t value = glitchHash(step, 10 + i);
+    state.digitX[i] = (value & 7) == 0 ? static_cast<int>((value >> 3) % 7) - 3 : 0;
+  }
+  const uint32_t top = glitchHash(step, 1);
+  const uint32_t bottom = glitchHash(step, 2);
+  state.topX = static_cast<int>(top % 5) * 2 - 4;
+  state.topY = static_cast<int>((top >> 4) % 5) * 2 - 4;
+  state.bottomX = static_cast<int>(bottom % 5) * 2 - 4;
+  state.bottomY = static_cast<int>((bottom >> 4) % 5) * 2 - 4;
+  state.topVisible = ((top >> 8) % 7) != 0;
+  state.bottomVisible = ((bottom >> 8) % 7) != 0;
+  return state;
+}
+
 bool updateEffect(uint32_t nowMs, time_t now, const struct tm *localTime, bool forecastAvailable) {
   if (activeEffect == Effect::None) {
     const bool ready = CLOCK_EFFECTS_DEMO ? nowMs - demoPauseStartedMs >= 1500
@@ -388,6 +541,7 @@ bool updateEffect(uint32_t nowMs, time_t now, const struct tm *localTime, bool f
     effectStartedMs = nowMs;
     if (activeEffect == Effect::Television) {
       previousTvHeight = kScreenHeight;
+      tvExpandCleared = false;
     }
   }
   const uint32_t elapsed = nowMs - effectStartedMs;
@@ -409,17 +563,24 @@ bool updateEffect(uint32_t nowMs, time_t now, const struct tm *localTime, bool f
     drawTelevision(elapsed);
     return true;
   }
-  int motionMs = 0;
   if (activeEffect == Effect::FallingDigits) {
-    // Сегменты падают с ускорением, затем проходят тот же путь обратно.
-    const uint32_t duration = kEffectLengths[static_cast<int>(Effect::FallingDigits)];
-    motionMs = min(elapsed, duration - elapsed);
+    renderFallingDigits(digits, elapsed);
+    return true;
   }
-  renderDigits(digits, motionMs);
-  const int shift = activeEffect == Effect::ColonGlitch
-      ? static_cast<int>(7 * sinf(elapsed / 120.0f)) : 0;
-  face.fillCircle(160 + shift, 53 + shift, 6, TFT_WHITE);
-  face.fillCircle(160 - shift, 97 - shift, 6, TFT_WHITE);
+  if (activeEffect == Effect::ColonGlitch) {
+    const GlitchState glitch = glitchAt(elapsed);
+    renderDigits(digits, 0, glitch.digitX);
+    if (glitch.topVisible) {
+      face.fillCircle(160 + glitch.topX, 53 + glitch.topY, 6, TFT_WHITE);
+    }
+    if (glitch.bottomVisible) {
+      face.fillCircle(160 + glitch.bottomX, 97 + glitch.bottomY, 6, TFT_WHITE);
+    }
+  } else {
+    renderDigits(digits);
+    face.fillCircle(160, 53, 6, TFT_WHITE);
+    face.fillCircle(160, 97, 6, TFT_WHITE);
+  }
   if (activeEffect == Effect::Television) {
     renderFooter(localTime, forecastAvailable);
     pushFaceRows(0, 0, kScreenHeight, kTimeColor);
@@ -493,11 +654,19 @@ void updateClock() {
   if (minuteTransition && continuous && elapsed < kMinuteTransitionMs) {
     const int next = localTime.tm_hour * 60 + localTime.tm_min;
     const int previous = (next + 1439) % 1440;
+    const float perDigitMs = kMinuteTransitionMs - 3 * kMinuteStaggerMs;
     face.setViewport(0, 0, kScreenWidth, kFaceHeight);
     face.fillRect(0, 0, kScreenWidth, kFaceHeight, TFT_BLACK);
     for (int i = 0; i < 4; ++i) {
-      drawMovingDigit(digitX[i], digitAt(previous, i), digitAt(next, i),
-                      static_cast<float>(elapsed) / kMinuteTransitionMs);
+      const int oldDigit = digitAt(previous, i);
+      const int newDigit = digitAt(next, i);
+      if (oldDigit == newDigit) {
+        drawDigit(digitX[i], newDigit, i, 0);
+        continue;
+      }
+      const float progress = clamp01(
+          (static_cast<float>(elapsed) - i * kMinuteStaggerMs) / perDigitMs);
+      drawMovingDigit(digitX[i], oldDigit, newDigit, progress);
     }
     face.resetViewport();
     if (colonVisible) {
@@ -529,6 +698,12 @@ void updateWeather(uint32_t nowMs) {
   if (WiFi.status() != WL_CONNECTED || now < 1704067200 ||
       (weatherAttempted &&
        nowMs - lastWeatherAttemptMs < (lastWeatherSucceeded ? kWeatherRefreshMs : kWeatherRetryMs))) {
+    return;
+  }
+  struct tm localTime;
+  localtime_r(&now, &localTime);
+  // Не начинаем блокирующий HTTPS-запрос перед сменой минуты.
+  if (localTime.tm_sec >= 45) {
     return;
   }
   weatherAttempted = true;
@@ -587,7 +762,9 @@ void loop() {
     lastReconnectMs = now;
     WiFi.reconnect();
   }
-  if (now - lastRefreshMs >= kRefreshIntervalMs) {
+  const uint32_t refreshInterval =
+      (activeEffect != Effect::None || minuteTransition) ? kAnimationRefreshMs : kRefreshIntervalMs;
+  if (now - lastRefreshMs >= refreshInterval) {
     lastRefreshMs = now;
     updateClock();
   }
