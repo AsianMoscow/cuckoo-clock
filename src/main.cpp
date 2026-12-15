@@ -114,19 +114,51 @@ void drawWeatherIcon(int x, int y, uint8_t code) {
   }
 }
 
+void drawWeekday(int x, int centerY, int weekday) {
+  enum Glyph { Pe, En, Ve, Te, Es, Er, Che, Be };
+  static constexpr uint8_t glyphs[][7] = {
+      {31, 17, 17, 17, 17, 17, 17},  // П
+      {17, 17, 17, 31, 17, 17, 17},  // Н
+      {30, 17, 17, 30, 17, 17, 30},  // В
+      {31, 4, 4, 4, 4, 4, 4},       // Т
+      {14, 17, 16, 16, 16, 17, 14},  // С
+      {30, 17, 17, 30, 16, 16, 16},  // Р
+      {17, 17, 17, 15, 1, 1, 1},    // Ч
+      {31, 16, 16, 30, 17, 17, 30},  // Б
+  };
+  // tm_wday начинается с воскресенья.
+  static constexpr Glyph weekdays[][2] = {
+      {Ve, Es}, {Pe, En}, {Ve, Te}, {Es, Er}, {Che, Te}, {Pe, Te}, {Es, Be},
+  };
+  constexpr int scale = 2;
+  for (Glyph glyph : weekdays[weekday]) {
+    for (int row = 0; row < 7; ++row) {
+      for (int column = 0; column < 5; ++column) {
+        if (glyphs[glyph][row] & (0x10 >> column)) {
+          face.fillRect(x + column * scale, centerY + (row - 3) * scale - 1,
+                        scale, scale, TFT_WHITE);
+        }
+      }
+    }
+    x += 6 * scale;
+  }
+}
+
 void drawFooter(const struct tm *localTime, bool forecastAvailable) {
   char text[11] = "--/--/----";
   if (localTime) {
     strftime(text, sizeof(text), "%d/%m/%Y", localTime);
   }
   face.fillSprite(TFT_BLACK);
-  face.setTextDatum(MC_DATUM);
   face.setTextColor(TFT_WHITE, TFT_BLACK);
-  face.drawString("+1h", 260, 17, 2);
-
   face.setFreeFont(&FreeSansBold12pt7b);
   face.setTextDatum(ML_DATUM);
-  face.drawString(text, 8, 48);
+  constexpr int dateX = 8;
+  constexpr int dateY = 48;
+  const int dateWidth = face.drawString(text, dateX, dateY);
+  if (localTime) {
+    drawWeekday(dateX + dateWidth + 7, dateY, localTime->tm_wday);
+  }
   if (forecastAvailable) {
     drawWeatherIcon(196, 50, forecast.code);
     char temperature[5];
