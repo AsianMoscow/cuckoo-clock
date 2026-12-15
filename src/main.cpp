@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <ArduinoOTA.h>
 #include <ESP8266WiFi.h>
 #include <TFT_eSPI.h>
 #include <time.h>
@@ -30,6 +31,7 @@ bool hasForecast = false;
 bool lastForecastAvailable = false;
 bool footerDirty = false;
 bool wifiLogoVisible = false;
+bool otaStarted = false;
 WeatherForecast forecast = {};
 constexpr int kFaceHeight = 150;
 constexpr int kScreenWidth = 320;
@@ -541,6 +543,17 @@ void updateWeather(uint32_t nowMs) {
   updateClock();
 }
 
+void updateOta() {
+  if (!otaStarted && WiFi.status() == WL_CONNECTED) {
+    ArduinoOTA.setHostname("cuckoo-clock");
+    ArduinoOTA.begin();
+    otaStarted = true;
+  }
+  if (otaStarted) {
+    ArduinoOTA.handle();
+  }
+}
+
 }  // namespace
 
 void setup() {
@@ -568,6 +581,7 @@ void setup() {
 
 void loop() {
   const uint32_t now = millis();
+  updateOta();
   if (hasWifiCredentials() && WiFi.status() != WL_CONNECTED &&
       now - lastReconnectMs >= kReconnectIntervalMs) {
     lastReconnectMs = now;
