@@ -32,8 +32,8 @@ constexpr int kScreenHeight = 240;
 constexpr uint16_t kBackground = TFT_BLACK;
 constexpr uint16_t kIce = 0xD6BF;  // Холодный светло-голубой цвет сегментов.
 
-enum class Effect { Impact, Fly, FallingDigit, ColonGlitch, Television, None };
-constexpr uint32_t kEffectLengths[] = {2700, 3600, 2500, 2400, 2100};
+enum class Effect { FallingDigit, ColonGlitch, Rainbow, Television, None };
+constexpr uint32_t kEffectLengths[] = {2500, 2400, 3600, 2100};
 constexpr int kEffectCount = sizeof(kEffectLengths) / sizeof(kEffectLengths[0]);
 Effect activeEffect = Effect::None;
 int nextDemoEffect = 0;
@@ -77,8 +77,8 @@ void renderDigits(const struct tm *localTime, int fall = 0) {
   drawDigit(246, localTime ? localTime->tm_min % 10 : -1, fall);
 }
 
-void pushFaceRows(int y, int sourceY, int height) {
-  face.setBitmapColor(kIce, kBackground);
+void pushFaceRows(int y, int sourceY, int height, uint16_t color = kIce) {
+  face.setBitmapColor(color, kBackground);
   auto *pixels = static_cast<uint8_t *>(face.getPointer());
   if (pixels) {
     display.pushImage(0, y, kScreenWidth, height, pixels + sourceY * (kScreenWidth / 8), false);
@@ -208,42 +208,20 @@ void drawFooter(const struct tm *localTime, bool forecastAvailable) {
   pushFaceRows(kFaceHeight, kFaceHeight, kScreenHeight - kFaceHeight);
 }
 
-void drawImpact(uint32_t elapsed) {
-  constexpr int x = 225;
-  constexpr int y = 52;
-  static constexpr int ends[][2] = {{137, 8}, {255, 0}, {315, 33}, {295, 141}, {166, 133}};
-  const int spread = min(elapsed, 420U);
-  for (const auto &end : ends) {
-    const int dx = (end[0] - x) * spread / 420;
-    const int dy = (end[1] - y) * spread / 420;
-    const int jointX = x + dx / 2 + dy / 6;
-    const int jointY = y + dy / 2 - dx / 6;
-    face.drawLine(x, y, jointX, jointY, TFT_WHITE);
-    face.drawLine(jointX, jointY, x + dx, y + dy, TFT_WHITE);
-    face.drawLine(jointX, jointY, jointX + dx / 5 - dy / 4,
-                  jointY + dy / 5 + dx / 4, TFT_WHITE);
+void drawRainbow(uint32_t elapsed) {
+  static constexpr uint16_t colors[] = {
+      TFT_RED, TFT_ORANGE, TFT_YELLOW, TFT_GREEN, TFT_BLUE, TFT_VIOLET,
+  };
+  constexpr int colorCount = sizeof(colors) / sizeof(colors[0]);
+  // Один цвет на полосу монохромного кадра; чёрный фон остаётся на месте.
+  constexpr int bandHeight = kFaceHeight / colorCount;
+  const int offset = (elapsed / 40) % kFaceHeight;
+  for (int y = 0; y < kFaceHeight;) {
+    const int position = (y + offset) % kFaceHeight;
+    const int height = min(kFaceHeight - y, bandHeight - position % bandHeight);
+    pushFaceRows(y, y, height, colors[position / bandHeight]);
+    y += height;
   }
-  face.fillCircle(x, y, 10, TFT_BLACK);
-  face.drawCircle(x, y, 10, TFT_WHITE);
-  face.drawCircle(x - 2, y + 1, 5, TFT_WHITE);
-}
-
-void drawFly(uint32_t elapsed) {
-  int x = 120 + 10 * sinf(elapsed / 110.0f);
-  int y = 58 + 5 * sinf(elapsed / 80.0f);
-  if (elapsed < 850) {
-    x = -15 + 135 * static_cast<int>(elapsed) / 850;
-    y = 58 + 22 * sinf(elapsed / 130.0f);
-  } else if (elapsed > 2650) {
-    x = 120 + 220 * static_cast<int>(elapsed - 2650) / 950;
-    y = 58 - static_cast<int>(elapsed - 2650) / 23;
-  }
-  face.fillCircle(x, y, 12, TFT_BLACK);
-  const int wing = elapsed / 50 % 2 == 0 ? 5 : 8;
-  face.drawEllipse(x - 5, y - 3, 5, wing, TFT_WHITE);
-  face.drawEllipse(x + 5, y - 3, 5, wing, TFT_WHITE);
-  face.fillEllipse(x, y + 1, 4, 7, TFT_WHITE);
-  face.fillCircle(x, y - 6, 3, TFT_WHITE);
 }
 
 void drawTelevision(uint32_t elapsed) {
@@ -326,11 +304,6 @@ bool updateEffect(uint32_t nowMs, const struct tm *localTime, bool forecastAvail
     fall = motion * motion / 7200;
   }
   renderDigits(digits, fall);
-  if (activeEffect == Effect::Impact) {
-    drawImpact(elapsed);
-  } else if (activeEffect == Effect::Fly) {
-    drawFly(elapsed);
-  }
   const int shift = activeEffect == Effect::ColonGlitch
       ? static_cast<int>(7 * sinf(elapsed / 120.0f)) : 0;
   face.fillCircle(160 + shift, 53 + shift, 6, TFT_WHITE);
@@ -338,6 +311,8 @@ bool updateEffect(uint32_t nowMs, const struct tm *localTime, bool forecastAvail
   if (activeEffect == Effect::Television) {
     renderFooter(localTime, forecastAvailable);
     pushFaceRows(0, 0, kScreenHeight);
+  } else if (activeEffect == Effect::Rainbow) {
+    drawRainbow(elapsed);
   } else {
     pushFaceRows(0, 0, kFaceHeight);
   }
