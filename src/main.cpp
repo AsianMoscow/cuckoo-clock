@@ -16,7 +16,7 @@ uint32_t lastRefreshMs = 0;
 time_t lastRenderedMinute = -1;
 int lastRenderedDate = -1;
 int lastColonVisible = -1;
-constexpr int kFaceHeight = 128;
+constexpr int kFaceHeight = 150;
 constexpr uint16_t kBackground = 0xFFDD;  // Тёплый светлый фон.
 constexpr uint16_t kOrange = 0xDBAA;      // RGB565 для #D97757 (Claude).
 constexpr uint16_t kBlue = 0x22B4;        // RGB565 для #2456A6.
@@ -33,33 +33,33 @@ void drawDigit(int x, int digit) {
       0x6D, 0x7D, 0x07, 0x7F, 0x6F,
   };
   const uint8_t mask = digit < 0 ? 0x40 : segments[digit];
-  if (mask & 0x01) face.fillRoundRect(x + 8, 12, 40, 10, 4, TFT_WHITE);
-  if (mask & 0x02) face.fillRoundRect(x + 47, 19, 9, 41, 4, TFT_WHITE);
-  if (mask & 0x04) face.fillRoundRect(x + 47, 65, 9, 41, 4, TFT_WHITE);
-  if (mask & 0x08) face.fillRoundRect(x + 8, 104, 40, 10, 4, TFT_WHITE);
-  if (mask & 0x10) face.fillRoundRect(x, 65, 9, 41, 4, TFT_WHITE);
-  if (mask & 0x20) face.fillRoundRect(x, 19, 9, 41, 4, TFT_WHITE);
-  if (mask & 0x40) face.fillRoundRect(x + 8, 58, 40, 10, 4, TFT_WHITE);
+  if (mask & 0x01) face.fillRoundRect(x + 8, 8, 48, 13, 5, TFT_WHITE);
+  if (mask & 0x02) face.fillRoundRect(x + 51, 19, 13, 52, 5, TFT_WHITE);
+  if (mask & 0x04) face.fillRoundRect(x + 51, 78, 13, 52, 5, TFT_WHITE);
+  if (mask & 0x08) face.fillRoundRect(x + 8, 128, 48, 13, 5, TFT_WHITE);
+  if (mask & 0x10) face.fillRoundRect(x, 78, 13, 52, 5, TFT_WHITE);
+  if (mask & 0x20) face.fillRoundRect(x, 19, 13, 52, 5, TFT_WHITE);
+  if (mask & 0x40) face.fillRoundRect(x + 8, 68, 48, 13, 5, TFT_WHITE);
 }
 
 void drawTime(const struct tm *localTime) {
   face.fillSprite(TFT_BLACK);
-  drawDigit(24, localTime ? localTime->tm_hour / 10 : -1);
-  drawDigit(90, localTime ? localTime->tm_hour % 10 : -1);
-  drawDigit(174, localTime ? localTime->tm_min / 10 : -1);
-  drawDigit(240, localTime ? localTime->tm_min % 10 : -1);
+  drawDigit(10, localTime ? localTime->tm_hour / 10 : -1);
+  drawDigit(83, localTime ? localTime->tm_hour % 10 : -1);
+  drawDigit(173, localTime ? localTime->tm_min / 10 : -1);
+  drawDigit(246, localTime ? localTime->tm_min % 10 : -1);
   face.setBitmapColor(kOrange, kBackground);
-  face.pushSprite(0, 16);
+  face.pushSprite(0, 0);
 }
 
 void drawColon(bool visible) {
   colon.fillSprite(TFT_BLACK);
   if (visible) {
-    colon.fillCircle(12, 12, 5, TFT_WHITE);
-    colon.fillCircle(12, 47, 5, TFT_WHITE);
+    colon.fillCircle(11, 12, 6, TFT_WHITE);
+    colon.fillCircle(11, 56, 6, TFT_WHITE);
   }
   colon.setBitmapColor(kOrange, kBackground);
-  colon.pushSprite(148, 51);
+  colon.pushSprite(149, 41);
 }
 
 void drawDate(const struct tm *localTime) {
@@ -71,9 +71,9 @@ void drawDate(const struct tm *localTime) {
   face.setFreeFont(&FreeSansBold18pt7b);
   face.setTextDatum(MC_DATUM);
   face.setTextColor(TFT_WHITE, TFT_BLACK);
-  face.drawString(text, 160, 40);
+  face.drawString(text, 160, 45);
   face.setBitmapColor(kBlue, kBackground);
-  face.pushSprite(0, 160);
+  face.pushSprite(0, 150);
 }
 
 void updateClock() {
@@ -106,10 +106,10 @@ void setup() {
   display.init();
   display.setRotation(1);  // Горизонтально: 320 x 240.
   display.fillScreen(kBackground);
-  face.setColorDepth(1);  // Буфер 320 x 128 занимает около 5 КБ ОЗУ.
+  face.setColorDepth(1);  // Буфер 320 x 150 занимает около 6 КБ ОЗУ.
   face.createSprite(320, kFaceHeight);
   colon.setColorDepth(1);
-  colon.createSprite(24, 62);  // Буфер двоеточия занимает менее 200 байт.
+  colon.createSprite(22, 76);  // Буфер двоеточия занимает около 210 байт.
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
