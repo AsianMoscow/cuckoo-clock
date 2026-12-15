@@ -15,14 +15,18 @@ constexpr uint32_t kReconnectIntervalMs = 15000;
 constexpr uint32_t kRefreshIntervalMs = 50;
 constexpr uint32_t kAnimationRefreshMs = 33;
 constexpr uint32_t kWeatherRefreshMs = 30UL * 60UL * 1000UL;
-constexpr uint32_t kWeatherRetryMs = 60UL * 1000UL;
+constexpr uint32_t kWeatherRetryMs = 30UL * 1000UL;
 uint32_t lastReconnectMs = 0;
 uint32_t lastRefreshMs = 0;
 uint32_t lastWeatherAttemptMs = 0;
 time_t lastRenderedMinute = -1;
 time_t lastClockSample = 0;
-constexpr uint32_t kMinuteTransitionMs = 520;
-constexpr uint32_t kMinuteStaggerMs = 25;
+constexpr uint32_t kMinuteTransitionMs = 740;
+constexpr uint32_t kMinuteStaggerMs = 22;
+constexpr uint32_t kMinuteSegmentStaggerMs = 8;
+constexpr uint32_t kMinuteFlashMs = 70;
+constexpr uint32_t kMinuteMotionMs = kMinuteTransitionMs - 3 * kMinuteStaggerMs -
+                                    3 * kMinuteSegmentStaggerMs - kMinuteFlashMs;
 bool minuteTransition = false;
 uint32_t transitionStartedMs = 0;
 int lastRenderedDate = -1;
@@ -34,6 +38,15 @@ bool lastForecastAvailable = false;
 bool footerDirty = false;
 bool wifiLogoVisible = false;
 bool otaStarted = false;
+bool otaActive = false;
+ota_error_t otaLastError = OTA_AUTH_ERROR;
+uint32_t otaReceived = 0;
+uint32_t otaTotal = 0;
+uint32_t otaShownTotal = 0;
+int otaShownPercent = -1;
+uint32_t otaLastDrawMs = 0;
+uint32_t otaErrorUntilMs = 0;
+bool otaErrorPending = false;
 WeatherForecast forecast = {};
 constexpr int kFaceHeight = 150;
 constexpr int kScreenWidth = 320;
@@ -96,6 +109,13 @@ float easeOutCubic(float value) {
   return 1 - inverse * inverse * inverse;
 }
 
+float easeOutBack(float value) {
+  constexpr float kOvershoot = 1.2f;
+  const float shifted = value - 1;
+  return 1 + (kOvershoot + 1) * shifted * shifted * shifted +
+         kOvershoot * shifted * shifted;
+}
+
 uint32_t glitchHash(uint32_t step, uint32_t salt) {
   uint32_t value = step * 0x9E3779B1u + salt * 0x85EBCA6Bu;
   value ^= value >> 16;
@@ -108,10 +128,11 @@ uint32_t glitchHash(uint32_t step, uint32_t salt) {
 
 // Вершины задаются вдоль и поперёк палочки, чтобы при повороте
 // сохранялись те же острые концы, что и у неподвижной цифры.
-void drawPointedBar(float cx, float cy, float length, float ux, float uy) {
-  constexpr float halfWidth = 6;
-  const float tip = length / 2 - 1;  // Небольшой отступ между концами сегментов.
-  const float shoulder = tip - halfWidth;
+void drawPointedBar(float cx, float cy, float length, float ux, float uy, float scale = 1.0f) {
+  if (scale <= 0.06f) return;
+  const float halfWidth = 6 * scale;
+  const float tip = length * 0.5f * scale - scale;  // Небольшой отступ между концами сегментов.
+  const float shoulder = tip > halfWidth ? tip - halfWidth : 0.0f;
   struct Point { int x, y; };
   const auto point = [&](float along, float across) -> Point {
     return {static_cast<int>(lroundf(cx + along * ux - across * uy)),
@@ -154,57 +175,131 @@ void renderDigits(const struct tm *localTime, int motionMs = 0, const int *xOffs
   }
 }
 
-void drawMovingDigit(int x, int oldDigit, int newDigit, float progress) {
+void drawTransitionDigit(int x, int oldDigit, int newDigit, int position, float elapsedMs) {
+  constexpr float kCoilMs = 80.0f;
+  constexpr float kBurstEndMs = 320.0f;
   const uint8_t oldMask = segments[oldDigit];
   const uint8_t newMask = segments[newDigit];
-  uint8_t available = oldMask & ~newMask;
+  const float centerX = x + 32.0f;
+  const float centerY = 75.0f;
   for (int i = 0; i < 7; ++i) {
-    if (!(newMask & (1 << i))) continue;
-    const Segment &end = shapes[i];
-    int startIndex = -1;
-    if (oldMask & (1 << i)) {
-      startIndex = i;
+    const bool was = (oldMask & (1 << i)) != 0;
+    const bool now = (newMask & (1 << i)) != 0;
+    if (!was && !now) continue;
+    const Segment &seg = shapes[i];
+    const float baseCx = x + seg.x + seg.width / 2.0f;
+    const float baseCy = seg.y + seg.height / 2.0f;
+    const float baseLen = max(seg.width, seg.height);
+    const float finalAngle = seg.height > seg.width ? HALF_PI : 0.0f;
+    const uint32_t h = glitchHash(position * 8 + i, 101);
+    const float delayMs = static_cast<float>((h >> 24) & 3) * kMinuteSegmentStaggerMs;
+    const float t = elapsedMs - delayMs;
+    if (t <= 0) {
+      if (was) drawPointedBar(baseCx, baseCy, baseLen, cosf(finalAngle), sinf(finalAngle));
+      continue;
+    }
+    const float dx = baseCx - centerX;
+    const float dy = baseCy - centerY;
+    const float distance = sqrtf(dx * dx + dy * dy);
+    const float radialX = distance > 0.001f ? dx / distance : 0.0f;
+    const float radialY = distance > 0.001f ? dy / distance : 0.0f;
+    const float baseAngle = atan2f(dy, dx);
+    const float burstAngle = baseAngle +
+        (static_cast<float>((h >> 8) & 15) - 7.5f) * 0.045f - 0.15f;
+    const float burstX = cosf(burstAngle);
+    const float burstY = sinf(burstAngle);
+    const float burstRadius = 52.0f + static_cast<float>(h % 43);
+    const float spinDirection = ((h >> 16) & 1) ? 1.0f : -1.0f;
+    const float spinAmount = (2.0f + static_cast<float>((h >> 17) & 7) * 0.11f) * spinDirection;
+    const float coilX = -radialX * 5.0f;
+    const float coilY = -radialY * 5.0f;
+
+    if (t < kCoilMs) {
+      if (!was) continue;
+      const float coil = easeInOut(t / kCoilMs);
+      drawPointedBar(baseCx + coilX * coil, baseCy + coilY * coil, baseLen,
+                     cosf(finalAngle), sinf(finalAngle));
+      continue;
+    }
+
+    if (t < kBurstEndMs) {
+      const float burst = easeOutCubic(clamp01((t - kCoilMs) / (kBurstEndMs - kCoilMs)));
+      if (was && now) {
+        const float bump = 9.0f * burst;
+        const float angle = finalAngle + spinDirection * 0.45f * burst;
+        drawPointedBar(baseCx + coilX + burstX * bump, baseCy + coilY + burstY * bump,
+                       baseLen, cosf(angle), sinf(angle));
+      } else if (was) {
+        const float radius = burstRadius * burst;
+        const float scale = 1.0f - easeInOut(burst);
+        const float angle = finalAngle + spinAmount * burst;
+        drawPointedBar(baseCx + coilX + burstX * radius, baseCy + coilY + burstY * radius,
+                       baseLen, cosf(angle), sinf(angle), scale);
+      } else {
+        const float radius = burstRadius * burst * 0.55f;
+        const float scale = min(1.0f, burst * 1.25f);
+        const float angle = finalAngle + spinAmount * burst;
+        drawPointedBar(baseCx + burstX * radius, baseCy + burstY * radius, baseLen,
+                       cosf(angle), sinf(angle), scale);
+      }
+      continue;
+    }
+
+    if (was && !now) continue;
+    const float u = clamp01((t - kBurstEndMs) / (kMinuteMotionMs - kBurstEndMs));
+    const float spring = easeOutBack(u);
+    if (was && now) {
+      const float endOffsetX = coilX + burstX * 9.0f;
+      const float endOffsetY = coilY + burstY * 9.0f;
+      const float endAngle = finalAngle + spinDirection * 0.45f;
+      const float angle = finalAngle + (endAngle - finalAngle) * (1 - spring);
+      drawPointedBar(baseCx + endOffsetX * (1 - spring),
+                     baseCy + endOffsetY * (1 - spring),
+                     baseLen, cosf(angle), sinf(angle));
     } else {
-      // Берём ближайшую свободную палочку этой цифры.
-      int bestDistance = INT_MAX;
-      for (int j = 0; j < 7; ++j) {
-        if (!(available & (1 << j))) continue;
-        const int dx = end.x - shapes[j].x;
-        const int dy = end.y - shapes[j].y;
-        const int distance = dx * dx + dy * dy;
-        if (distance < bestDistance) {
-          bestDistance = distance;
-          startIndex = j;
-        }
+      const float startRadius = burstRadius * 0.55f;
+      const float startX = baseCx + burstX * startRadius;
+      const float startY = baseCy + burstY * startRadius;
+      const float vx = baseCx - startX;
+      const float vy = baseCy - startY;
+      const float length = sqrtf(vx * vx + vy * vy);
+      float nx = 0.0f;
+      float ny = 0.0f;
+      if (length > 0.001f) {
+        nx = -vy / length;
+        ny = vx / length;
+      }
+      const float bend = (26.0f + static_cast<float>(h & 15)) *
+                         (((h >> 21) & 1) ? 1.0f : -1.0f);
+      const float controlX = (startX + baseCx) * 0.5f + nx * bend;
+      const float controlY = (startY + baseCy) * 0.5f + ny * bend;
+      const float left = 1 - spring;
+      const float cx = left * left * startX + 2 * left * spring * controlX +
+                       spring * spring * baseCx;
+      const float cy = left * left * startY + 2 * left * spring * controlY +
+                       spring * spring * baseCy;
+      const float startAngle = finalAngle + spinAmount;
+      const float angle = startAngle + (finalAngle - startAngle) * easeOutCubic(u);
+      drawPointedBar(cx, cy, baseLen, cosf(angle), sinf(angle));
+    }
+  }
+
+  // Короткие искры, разлетающиеся от цифры в фазе взрыва.
+  constexpr float kSparkEndMs = 390.0f;
+  if (elapsedMs > kCoilMs && elapsedMs < kSparkEndMs) {
+    const float sparkProgress = (elapsedMs - kCoilMs) / (kSparkEndMs - kCoilMs);
+    const float spread = easeOutCubic(sparkProgress);
+    for (int k = 0; k < 4; ++k) {
+      const uint32_t sparkHash = glitchHash(position * 7 + k, 777);
+      const float angle = static_cast<float>(sparkHash & 0xFF) * (2 * PI / 256.0f);
+      const float radius = (24.0f + static_cast<float>((sparkHash >> 8) & 31) * 2.0f) * spread;
+      const int px = static_cast<int>(lroundf(centerX + cosf(angle) * radius));
+      const int py = static_cast<int>(lroundf(centerY - 12.0f + sinf(angle) * radius * 0.85f));
+      const int dotRadius = static_cast<int>(lroundf(3.0f * (1 - sparkProgress)));
+      if (dotRadius >= 1) {
+        face.fillCircle(px, py, dotRadius, TFT_WHITE);
       }
     }
-    if (startIndex < 0) {
-      const int y = -end.height + (end.y + end.height) * progress * progress;
-      drawSegment(x + end.x, y, end);
-      continue;
-    }
-    available &= ~(1 << startIndex);
-    const Segment &start = shapes[startIndex];
-    if (startIndex == i) {
-      drawSegment(x + end.x, end.y, end);
-      continue;
-    }
-    const float eased = easeInOut(progress);
-    const float cx = x + (start.x + start.width / 2.0f) * (1 - eased)
-                       + (end.x + end.width / 2.0f) * eased;
-    const float cy = (start.y + start.height / 2.0f) * (1 - eased)
-                       + (end.y + end.height / 2.0f) * eased;
-    const float vertical = (start.height > start.width) * (1 - eased)
-                         + (end.height > end.width) * eased;
-    const float length = max(start.width, start.height) * (1 - eased)
-                       + max(end.width, end.height) * eased;
-    drawPointedBar(cx, cy, length, cosf(vertical * HALF_PI), sinf(vertical * HALF_PI));
-  }
-  for (int i = 0; i < 7; ++i) {
-    if (!(available & (1 << i))) continue;
-    const Segment &start = shapes[i];
-    const int y = start.y + (kFaceHeight - start.y) * progress * progress;
-    drawSegment(x + start.x, y, start);
   }
 }
 
@@ -222,6 +317,9 @@ void renderFallingDigits(const struct tm *localTime, uint32_t elapsed) {
   constexpr uint32_t kAssembleMs = 1100;
   constexpr uint32_t kAssembleStaggerMs = 150;
   constexpr float kFallDistance = kFaceHeight + 70.0f;
+  constexpr int kColonY[] = {53, 97};
+  constexpr uint32_t kColonFallDelayMs[] = {90, 140};
+  constexpr uint32_t kColonAssembleDelayMs[] = {50, 110};
   face.setViewport(0, 0, kScreenWidth, kFaceHeight);
   face.fillRect(0, 0, kScreenWidth, kFaceHeight, TFT_BLACK);
   const int minuteOfDay = localTime->tm_hour * 60 + localTime->tm_min;
@@ -243,6 +341,13 @@ void renderFallingDigits(const struct tm *localTime, uint32_t elapsed) {
                       seg.y + static_cast<int>(fall), seg);
         }
       }
+      for (int k = 0; k < 2; ++k) {
+        const float u = clamp01((static_cast<float>(elapsed) - kColonFallDelayMs[k]) /
+                                static_cast<float>(kFallMs - 140));
+        const float fall = kFallDistance * u * u;
+        const int drift = static_cast<int>(fall * (k == 0 ? -0.12f : 0.12f));
+        face.fillCircle(160 + drift, kColonY[k] + static_cast<int>(fall), 6, TFT_WHITE);
+      }
     }
   } else {
     const uint32_t rel = elapsed - kPauseEndMs;
@@ -259,9 +364,14 @@ void renderFallingDigits(const struct tm *localTime, uint32_t elapsed) {
         drawSegment(digitX[position] + seg.x, y, seg);
       }
     }
+    for (int k = 0; k < 2; ++k) {
+      const float u = clamp01((static_cast<float>(rel) - kColonAssembleDelayMs[k]) /
+                              static_cast<float>(kAssembleMs));
+      const float startOffset = -static_cast<float>(kColonY[k] + 6 + 8);
+      const int y = kColonY[k] + static_cast<int>(lroundf(startOffset * (1 - easeOutCubic(u))));
+      face.fillCircle(160, y, 6, TFT_WHITE);
+    }
   }
-  face.fillCircle(160, 53, 6, TFT_WHITE);
-  face.fillCircle(160, 97, 6, TFT_WHITE);
   face.resetViewport();
   pushFaceRows(0, 0, kFaceHeight, kTimeColor);
 }
@@ -420,9 +530,9 @@ void drawRainbow(uint32_t elapsed) {
 }
 
 void pushFaceRowsScaled(int top, int height) {
-  constexpr int kChunkRows = 32;
+  constexpr int kChunkRows = 16;
   constexpr int kStride = kScreenWidth / 8;
-  static uint8_t chunk[kStride * kChunkRows];
+  uint8_t chunk[kStride * kChunkRows];
   const auto *source = static_cast<const uint8_t *>(face.getPointer());
   if (!source) return;
   display.setBitmapColor(kTimeColor, kBackground);
@@ -654,26 +764,20 @@ void updateClock() {
   if (minuteTransition && continuous && elapsed < kMinuteTransitionMs) {
     const int next = localTime.tm_hour * 60 + localTime.tm_min;
     const int previous = (next + 1439) % 1440;
-    const float perDigitMs = kMinuteTransitionMs - 3 * kMinuteStaggerMs;
     face.setViewport(0, 0, kScreenWidth, kFaceHeight);
     face.fillRect(0, 0, kScreenWidth, kFaceHeight, TFT_BLACK);
     for (int i = 0; i < 4; ++i) {
-      const int oldDigit = digitAt(previous, i);
-      const int newDigit = digitAt(next, i);
-      if (oldDigit == newDigit) {
-        drawDigit(digitX[i], newDigit, i, 0);
-        continue;
-      }
-      const float progress = clamp01(
-          (static_cast<float>(elapsed) - i * kMinuteStaggerMs) / perDigitMs);
-      drawMovingDigit(digitX[i], oldDigit, newDigit, progress);
+      const float digitElapsed = static_cast<float>(elapsed) - i * kMinuteStaggerMs;
+      drawTransitionDigit(digitX[i], digitAt(previous, i), digitAt(next, i), i, digitElapsed);
     }
     face.resetViewport();
     if (colonVisible) {
       face.fillCircle(160, 53, 6, TFT_WHITE);
       face.fillCircle(160, 97, 6, TFT_WHITE);
     }
-    pushFaceRows(0, 0, kFaceHeight, kTimeColor);
+    const uint16_t color =
+        elapsed >= kMinuteTransitionMs - kMinuteFlashMs ? TFT_WHITE : kTimeColor;
+    pushFaceRows(0, 0, kFaceHeight, color);
     lastColonVisible = colonVisible;
   } else if (minuteChanged || minuteTransition) {
     minuteTransition = false;
@@ -708,19 +812,170 @@ void updateWeather(uint32_t nowMs) {
   }
   weatherAttempted = true;
   lastWeatherAttemptMs = nowMs;
+  Serial.printf("Weather: fetching, heap %u\n", ESP.getFreeHeap());
   WeatherForecast next;
   lastWeatherSucceeded = fetchWeatherForecast(now, next);
   if (lastWeatherSucceeded) {
     forecast = next;
     hasForecast = true;
     footerDirty = true;
+    Serial.printf("Weather: %+dC, code %u, heap %u\n", forecast.temperatureC,
+                  static_cast<unsigned>(forecast.code), ESP.getFreeHeap());
+  } else {
+    Serial.printf("Weather: failed, heap %u\n", ESP.getFreeHeap());
   }
+  updateClock();
+}
+
+constexpr int kOtaBarX = 40;
+constexpr int kOtaBarY = 96;
+constexpr int kOtaBarW = 240;
+constexpr int kOtaBarH = 28;
+constexpr int kOtaInnerX = kOtaBarX + 3;
+constexpr int kOtaInnerY = kOtaBarY + 3;
+constexpr int kOtaInnerW = kOtaBarW - 6;
+constexpr int kOtaInnerH = kOtaBarH - 6;
+constexpr int kOtaPercentY = 152;
+constexpr int kOtaInfoY = 194;
+
+void drawOtaPercent(int percent) {
+  char text[8];
+  snprintf(text, sizeof(text), "%d%%", percent);
+  display.fillRect(80, kOtaPercentY - 18, kScreenWidth - 160, 36, kBackground);
+  display.setFreeFont(&FreeSansBold12pt7b);
+  display.setTextDatum(MC_DATUM);
+  display.setTextColor(TFT_WHITE, kBackground);
+  display.drawString(text, kScreenWidth / 2, kOtaPercentY);
+}
+
+void drawOtaInfoText(const char *text) {
+  display.fillRect(30, kOtaInfoY - 12, kScreenWidth - 60, 26, kBackground);
+  display.setTextDatum(MC_DATUM);
+  display.setTextColor(TFT_WHITE, kBackground);
+  display.drawString(text, kScreenWidth / 2, kOtaInfoY, 2);
+}
+
+void drawOtaStartScreen() {
+  display.fillScreen(kBackground);
+  display.setTextDatum(MC_DATUM);
+  display.setTextColor(TFT_WHITE, kBackground);
+  display.drawString("OTA UPDATE", kScreenWidth / 2, 62, 4);
+  display.drawRect(kOtaBarX, kOtaBarY, kOtaBarW, kOtaBarH, kTimeColor);
+  display.drawRect(kOtaBarX + 1, kOtaBarY + 1, kOtaBarW - 2, kOtaBarH - 2, kTimeColor);
+  display.setFreeFont(&FreeSansBold12pt7b);
+  display.setTextDatum(MC_DATUM);
+  display.setTextColor(TFT_WHITE, kBackground);
+  display.drawString("0%", kScreenWidth / 2, kOtaPercentY);
+  drawOtaInfoText("0 KB");
+}
+
+void drawOtaProgressUi(uint32_t received, uint32_t total) {
+  const uint64_t scaled = total > 0
+      ? static_cast<uint64_t>(received) * 100 / total : 0;
+  const int percent = scaled > 100 ? 100 : static_cast<int>(scaled);
+  const int previous = otaShownPercent;
+  const int filled = kOtaInnerW * percent / 100;
+  if (previous < 0 || percent < previous) {
+    display.fillRect(kOtaInnerX, kOtaInnerY, kOtaInnerW, kOtaInnerH, kBackground);
+    if (filled > 0) {
+      display.fillRect(kOtaInnerX, kOtaInnerY, filled, kOtaInnerH, kTimeColor);
+    }
+    drawOtaPercent(percent);
+  } else if (percent > previous) {
+    const int previousFilled = kOtaInnerW * previous / 100;
+    if (filled > previousFilled) {
+      display.fillRect(kOtaInnerX + previousFilled, kOtaInnerY,
+                       filled - previousFilled, kOtaInnerH, kTimeColor);
+    }
+    drawOtaPercent(percent);
+  }
+  char info[32];
+  snprintf(info, sizeof(info), "%u / %u KB",
+           static_cast<unsigned>((received + 512) / 1024),
+           static_cast<unsigned>((total + 512) / 1024));
+  drawOtaInfoText(info);
+  otaShownPercent = percent;
+  otaShownTotal = total;
+  otaLastDrawMs = millis();
+}
+
+void onOtaStart() {
+  otaActive = true;
+  otaReceived = 0;
+  otaTotal = 0;
+  otaShownPercent = 0;
+  otaShownTotal = 0;
+  otaLastDrawMs = millis();
+  activeEffect = Effect::None;
+  minuteTransition = false;
+  drawOtaStartScreen();
+}
+
+void onOtaProgress(unsigned int progress, unsigned int total) {
+  if (!otaActive) return;
+  otaReceived = progress;
+  otaTotal = total;
+  const uint32_t now = millis();
+  const uint64_t scaled = total > 0
+      ? static_cast<uint64_t>(progress) * 100 / total : 0;
+  const int percent = scaled > 100 ? 100 : static_cast<int>(scaled);
+  const bool totalChanged = total != otaShownTotal;
+  const bool percentChanged = percent != otaShownPercent;
+  if (!totalChanged && !percentChanged && now - otaLastDrawMs < 500) {
+    return;
+  }
+  if (!totalChanged && now - otaLastDrawMs < 80) {
+    return;
+  }
+  drawOtaProgressUi(progress, total);
+}
+
+void onOtaEnd() {
+  if (!otaActive) return;
+  drawOtaProgressUi(otaTotal, otaTotal);
+  drawOtaInfoText("REBOOTING...");
+}
+
+void onOtaError(ota_error_t error) {
+  otaActive = false;
+  otaLastError = error;
+  otaErrorPending = true;
+  otaErrorUntilMs = millis() + 2500;
+  display.fillScreen(kBackground);
+  display.setTextDatum(MC_DATUM);
+  display.setTextColor(TFT_RED, kBackground);
+  display.drawString("OTA ERROR", kScreenWidth / 2, 92, 4);
+  display.setFreeFont(&FreeSansBold12pt7b);
+  display.setTextDatum(MC_DATUM);
+  display.setTextColor(TFT_WHITE, kBackground);
+  char text[24];
+  snprintf(text, sizeof(text), "Code %d", static_cast<int>(error));
+  display.drawString(text, kScreenWidth / 2, 136);
+  display.drawString("Returning to clock", kScreenWidth / 2, 180, 2);
+}
+
+void restoreClockAfterOta() {
+  wifiLogoVisible = false;
+  activeEffect = Effect::None;
+  minuteTransition = false;
+  lastRenderedMinute = -1;
+  lastRenderedDate = -1;
+  lastColonVisible = -1;
+  lastClockSample = 0;
+  lastForecastAvailable = false;
+  footerDirty = true;
+  demoPauseStartedMs = millis();
+  lastRefreshMs = 0;
   updateClock();
 }
 
 void updateOta() {
   if (!otaStarted && WiFi.status() == WL_CONNECTED) {
     ArduinoOTA.setHostname("cuckoo-clock");
+    ArduinoOTA.onStart(onOtaStart);
+    ArduinoOTA.onProgress(onOtaProgress);
+    ArduinoOTA.onEnd(onOtaEnd);
+    ArduinoOTA.onError(onOtaError);
     ArduinoOTA.begin();
     otaStarted = true;
   }
@@ -732,6 +987,8 @@ void updateOta() {
 }  // namespace
 
 void setup() {
+  Serial.begin(115200);
+  Serial.printf("\nCuckoo clock boot, heap %u\n", ESP.getFreeHeap());
   display.init();
   display.setRotation(3);  // Горизонтально: 320 x 240.
   display.fillScreen(kBackground);
@@ -757,6 +1014,16 @@ void setup() {
 void loop() {
   const uint32_t now = millis();
   updateOta();
+  if (otaErrorPending) {
+    if (static_cast<int32_t>(now - otaErrorUntilMs) < 0) {
+      return;
+    }
+    otaErrorPending = false;
+    restoreClockAfterOta();
+  }
+  if (otaActive) {
+    return;
+  }
   if (hasWifiCredentials() && WiFi.status() != WL_CONNECTED &&
       now - lastReconnectMs >= kReconnectIntervalMs) {
     lastReconnectMs = now;

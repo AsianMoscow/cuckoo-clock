@@ -1,5 +1,6 @@
 #include "weather.h"
 
+#include <Arduino.h>
 #include <ArduinoJson.h>
 #include <ESP8266HTTPClient.h>
 #include <WiFiClientSecureBearSSL.h>
@@ -22,11 +23,14 @@ bool fetchWeatherForecast(time_t now, WeatherForecast &forecast) {
   client.setInsecure();
   HTTPClient http;
   http.useHTTP10(true);  // Поток JSON без chunked-кодирования.
-  http.setTimeout(5000);
+  http.setTimeout(10000);
   if (!http.begin(client, kForecastUrl)) {
+    Serial.println(F("Weather: begin failed"));
     return false;
   }
-  if (http.GET() != HTTP_CODE_OK) {
+  const int httpCode = http.GET();
+  if (httpCode != HTTP_CODE_OK) {
+    Serial.printf("Weather: HTTP %d\n", httpCode);
     http.end();
     return false;
   }
@@ -35,11 +39,12 @@ bool fetchWeatherForecast(time_t now, WeatherForecast &forecast) {
   filter["hourly"]["time"] = true;
   filter["hourly"]["temperature_2m"] = true;
   filter["hourly"]["weather_code"] = true;
-  DynamicJsonDocument data(6144);
+  DynamicJsonDocument data(4096);
   const DeserializationError error = deserializeJson(
       data, http.getStream(), DeserializationOption::Filter(filter));
   http.end();
   if (error) {
+    Serial.printf("Weather: JSON %s\n", error.c_str());
     return false;
   }
 
@@ -47,6 +52,7 @@ bool fetchWeatherForecast(time_t now, WeatherForecast &forecast) {
   JsonArray temperatures = data["hourly"]["temperature_2m"].as<JsonArray>();
   JsonArray codes = data["hourly"]["weather_code"].as<JsonArray>();
   if (times.isNull() || temperatures.size() != times.size() || codes.size() != times.size()) {
+    Serial.println(F("Weather: invalid hourly data"));
     return false;
   }
 
@@ -68,6 +74,7 @@ bool fetchWeatherForecast(time_t now, WeatherForecast &forecast) {
     }
   }
   if (bestIndex < 0 || bestDistance > 3600) {
+    Serial.println(F("Weather: no suitable hour"));
     return false;
   }
 
