@@ -27,6 +27,10 @@ constexpr uint32_t kMinuteSegmentStaggerMs = 8;
 constexpr uint32_t kMinuteFlashMs = 70;
 constexpr uint32_t kMinuteMotionMs = kMinuteTransitionMs - 3 * kMinuteStaggerMs -
                                     3 * kMinuteSegmentStaggerMs - kMinuteFlashMs;
+enum class MinuteAnimation : uint8_t { Magnetic, Flip, Reel, Scanner, Drops, Elastic };
+constexpr int kMinuteAnimationCount = 6;
+MinuteAnimation activeMinuteAnimation = MinuteAnimation::Magnetic;
+bool minuteAnimationChosen = false;
 bool minuteTransition = false;
 uint32_t transitionStartedMs = 0;
 int lastRenderedDate = -1;
@@ -76,6 +80,18 @@ bool tvExpandCleared = false;
 
 bool hasWifiCredentials() {
   return WIFI_SSID[0] != '\0';
+}
+
+void chooseMinuteAnimation() {
+  if (!minuteAnimationChosen) {
+    minuteAnimationChosen = true;
+    activeMinuteAnimation = MinuteAnimation::Magnetic;
+    return;
+  }
+  const int current = static_cast<int>(activeMinuteAnimation);
+  int next = random(kMinuteAnimationCount - 1);
+  if (next >= current) ++next;
+  activeMinuteAnimation = static_cast<MinuteAnimation>(next);
 }
 
 // Семь сегментов: верх, верхний правый, нижний правый, низ,
@@ -128,15 +144,20 @@ uint32_t glitchHash(uint32_t step, uint32_t salt) {
 
 // Вершины задаются вдоль и поперёк палочки, чтобы при повороте
 // сохранялись те же острые концы, что и у неподвижной цифры.
-void drawPointedBar(float cx, float cy, float length, float ux, float uy, float scale = 1.0f) {
-  if (scale <= 0.06f) return;
+void drawPointedBar(float cx, float cy, float length, float ux, float uy, float scale = 1.0f,
+                    float xScale = 1.0f, float xPivot = 0.0f) {
+  if (scale <= 0.06f || fabsf(xScale) <= 0.04f) return;
   const float halfWidth = 6 * scale;
   const float tip = length * 0.5f * scale - scale;  // Небольшой отступ между концами сегментов.
   const float shoulder = tip > halfWidth ? tip - halfWidth : 0.0f;
   struct Point { int x, y; };
   const auto point = [&](float along, float across) -> Point {
-    return {static_cast<int>(lroundf(cx + along * ux - across * uy)),
-            static_cast<int>(lroundf(cy + along * uy + across * ux))};
+    float x = cx + along * ux - across * uy;
+    const float y = cy + along * uy + across * ux;
+    if (xScale != 1.0f) {
+      x = xPivot + (x - xPivot) * xScale;
+    }
+    return {static_cast<int>(lroundf(x)), static_cast<int>(lroundf(y))};
   };
   const Point vertices[] = {
       point(-tip, 0), point(-shoulder, -halfWidth), point(shoulder, -halfWidth),
@@ -152,6 +173,14 @@ void drawSegment(int x, int y, const Segment &segment) {
   const bool vertical = segment.height > segment.width;
   drawPointedBar(x + segment.width / 2.0f, y + segment.height / 2.0f,
                  max(segment.width, segment.height), vertical ? 0 : 1, vertical ? 1 : 0);
+}
+
+void drawMask(int x, int y, uint8_t mask) {
+  for (int i = 0; i < 7; ++i) {
+    if (!(mask & (1 << i))) continue;
+    const Segment &seg = shapes[i];
+    drawSegment(x + seg.x, y + seg.y, seg);
+  }
 }
 
 void drawDigit(int x, int digit, int position, int motionMs) {
@@ -175,7 +204,7 @@ void renderDigits(const struct tm *localTime, int motionMs = 0, const int *xOffs
   }
 }
 
-void drawTransitionDigit(int x, int oldDigit, int newDigit, int position, float elapsedMs) {
+void drawMagneticDigit(int x, int oldDigit, int newDigit, int position, float elapsedMs) {
   constexpr float kCoilMs = 80.0f;
   constexpr float kBurstEndMs = 320.0f;
   const uint8_t oldMask = segments[oldDigit];
@@ -300,6 +329,402 @@ void drawTransitionDigit(int x, int oldDigit, int newDigit, int position, float 
         face.fillCircle(px, py, dotRadius, TFT_WHITE);
       }
     }
+  }
+}
+
+void drawScaledXMask(int x, uint8_t mask, float scaleX, float pivotX) {
+  for (int i = 0; i < 7; ++i) {
+    if (!(mask & (1 << i))) continue;
+    const Segment &seg = shapes[i];
+    const bool vertical = seg.height > seg.width;
+    const float cx = x + seg.x + seg.width / 2.0f;
+    const float cy = seg.y + seg.height / 2.0f;
+    const float length = max(seg.width, seg.height);
+    drawPointedBar(cx, cy, length, vertical ? 0.0f : 1.0f, vertical ? 1.0f : 0.0f,
+                   1.0f, scaleX, pivotX);
+  }
+}
+
+// «Перекидное табло»: каждый разряд переворачивается вокруг вертикальной оси.
+void drawFlipDigit(int x, int oldDigit, int newDigit, float elapsedMs) {
+  const uint8_t oldMask = segments[oldDigit];
+  const uint8_t newMask = segments[newDigit];
+  if (oldDigit == newDigit) {
+    drawMask(x, 0, newMask);
+    return;
+  }
+  constexpr float kFlipOutMs = 210.0f;
+  constexpr float kFlipInMs = 280.0f;
+  const float centerX = x + 32.0f;
+  if (elapsedMs <= 0.0f) {
+    drawMask(x, 0, oldMask);
+    return;
+  }
+  const auto drawEdge = [&]() {
+    face.fillRect(static_cast<int>(lroundf(centerX)) - 1, 8, 2, 134, TFT_WHITE);
+  };
+  if (elapsedMs < kFlipOutMs) {
+    const float scaleX = cosf(easeInOut(elapsedMs / kFlipOutMs) * HALF_PI);
+    if (scaleX <= 0.07f) {
+      drawEdge();
+    } else {
+      drawScaledXMask(x, oldMask, scaleX, centerX);
+    }
+    return;
+  }
+  if (elapsedMs < kFlipOutMs + kFlipInMs) {
+    const float scaleX = easeOutBack((elapsedMs - kFlipOutMs) / kFlipInMs);
+    if (scaleX <= 0.07f) {
+      drawEdge();
+    } else {
+      drawScaledXMask(x, newMask, scaleX, centerX);
+    }
+    return;
+  }
+  drawMask(x, 0, newMask);
+}
+
+// «Барабан»: старые цифры уходят вверх, новые въезжают снизу с отскоком.
+void drawReelDigit(int x, int oldDigit, int newDigit, float elapsedMs) {
+  const uint8_t oldMask = segments[oldDigit];
+  const uint8_t newMask = segments[newDigit];
+  if (oldDigit == newDigit) {
+    drawMask(x, 0, newMask);
+    return;
+  }
+  constexpr float kReelMs = 540.0f;
+  constexpr float kReelTravel = 166.0f;
+  if (elapsedMs <= 0.0f) {
+    drawMask(x, 0, oldMask);
+    return;
+  }
+  if (elapsedMs >= kReelMs) {
+    drawMask(x, 0, newMask);
+    return;
+  }
+  const float motion = easeOutBack(clamp01(elapsedMs / kReelMs));
+  const int oldY = static_cast<int>(lroundf(-kReelTravel * motion));
+  const int newY = static_cast<int>(lroundf(kReelTravel * (1.0f - motion)));
+  drawMask(x, oldY, oldMask);
+  drawMask(x, newY, newMask);
+}
+
+constexpr float kScannerSweepMs = 520.0f;
+
+float scannerFrontX(float elapsedMs) {
+  const float sweep = easeInOut(clamp01(elapsedMs / kScannerSweepMs));
+  return -4.0f + (static_cast<float>(kScreenWidth) + 8.0f) * sweep;
+}
+
+void drawScannerBeam(float elapsedMs) {
+  if (elapsedMs <= 0.0f || elapsedMs >= kScannerSweepMs) return;
+  const int fx = static_cast<int>(lroundf(scannerFrontX(elapsedMs)));
+  if (fx < 0 || fx >= kScreenWidth) return;
+  for (int y = 8; y < kFaceHeight - 6; y += 16) {
+    face.fillRect(fx, y, 2, 7, TFT_WHITE);
+  }
+}
+
+// «Сканер»: фронт идёт слева направо, старые сегменты остаются справа,
+// новые проявляются слева и слегка опускаются на место.
+void drawScannerDigit(int x, int oldDigit, int newDigit, float elapsedMs) {
+  const uint8_t oldMask = segments[oldDigit];
+  const uint8_t newMask = segments[newDigit];
+  if (oldDigit == newDigit || elapsedMs <= 0.0f) {
+    face.setViewport(0, 0, kScreenWidth, kFaceHeight);
+    drawMask(x, 0, oldMask);
+    return;
+  }
+  const float front = scannerFrontX(elapsedMs);
+  const float left = static_cast<float>(x);
+  const float right = static_cast<float>(x + 64);
+  face.setViewport(0, 0, kScreenWidth, kFaceHeight);
+  if (front <= left) {
+    drawMask(x, 0, oldMask);
+    return;
+  }
+  if (front >= right) {
+    drawMask(x, 0, newMask);
+    return;
+  }
+  const int split = static_cast<int>(floorf(front));
+  const int newWidth = max(0, min(64, split - x));
+  const int oldStart = split + 1;
+  const int oldWidth = max(0, min(64, x + 64 - oldStart));
+  const float localProgress = clamp01((front - left) / (right - left));
+  const int newOffsetY = static_cast<int>(lroundf(-18.0f * (1.0f - easeOutBack(localProgress))));
+  if (newWidth > 0) {
+    face.setViewport(x, 0, newWidth, kFaceHeight);
+    drawMask(x, newOffsetY, newMask);
+  }
+  if (oldWidth > 0) {
+    face.setViewport(oldStart, 0, oldWidth, kFaceHeight);
+    drawMask(x, 0, oldMask);
+  }
+}
+
+// «Капли»: старые сегменты стекают вниз, новые снова конденсируются сверху.
+void drawDropsDigit(int x, int oldDigit, int newDigit, int position, float elapsedMs) {
+  const uint8_t oldMask = segments[oldDigit];
+  const uint8_t newMask = segments[newDigit];
+  if (oldDigit == newDigit) {
+    drawMask(x, 0, newMask);
+    return;
+  }
+  constexpr float kMeltMs = 200.0f;
+  constexpr float kPauseMs = 25.0f;
+  constexpr float kFallMs = 140.0f;
+  constexpr float kFormMs = 170.0f;
+  constexpr float kDropsEndMs = 580.0f;
+  if (elapsedMs <= 0.0f) {
+    drawMask(x, 0, oldMask);
+    return;
+  }
+  if (elapsedMs >= kDropsEndMs) {
+    drawMask(x, 0, newMask);
+    return;
+  }
+
+  if (elapsedMs < kMeltMs) {
+    const float u = elapsedMs / kMeltMs;
+    const float ease = easeInOut(u);
+    for (int i = 0; i < 7; ++i) {
+      if (!(oldMask & (1 << i))) continue;
+      const Segment &seg = shapes[i];
+      const bool vertical = seg.height > seg.width;
+      const float cx = x + seg.x + seg.width / 2.0f;
+      const float cy = seg.y + seg.height / 2.0f;
+      const float length = max(seg.width, seg.height);
+      const float angle = vertical ? HALF_PI : 0.0f;
+      const float h = static_cast<float>(glitchHash(position * 8 + i, 211) & 0xFF) / 255.0f - 0.5f;
+      const float wobble = sinf(u * PI * 2.0f + h * 6.0f) * 3.0f * u;
+      const float fall = 46.0f * u * u;
+      const float scale = 1.0f - 0.72f * ease;
+      drawPointedBar(cx + wobble, cy + fall, length, cosf(angle), sinf(angle), scale);
+      if (u > 0.4f) {
+        const float drop = (u - 0.4f) / 0.6f;
+        face.fillCircle(static_cast<int>(lroundf(cx + wobble)),
+                        static_cast<int>(lroundf(cy + fall + 8.0f + 22.0f * drop * drop)),
+                        static_cast<int>(lroundf(4.5f - 1.5f * drop)), TFT_WHITE);
+      }
+    }
+    return;
+  }
+
+  if (elapsedMs < kMeltMs + kPauseMs) {
+    return;
+  }
+
+  const float tNew = elapsedMs - kMeltMs - kPauseMs;
+  for (int i = 0; i < 7; ++i) {
+    if (!(newMask & (1 << i))) continue;
+    const uint32_t h = glitchHash(position * 8 + i, 313);
+    const float delayMs = static_cast<float>(shapes[i].y) * 0.18f +
+                          static_cast<float>((h >> 16) & 3) * 2.5f;
+    const float t = tNew - delayMs;
+    if (t <= 0.0f) continue;
+    const Segment &seg = shapes[i];
+    const bool vertical = seg.height > seg.width;
+    const float cx = x + seg.x + seg.width / 2.0f;
+    const float cy = seg.y + seg.height / 2.0f;
+    const float length = max(seg.width, seg.height);
+    const float angle = vertical ? HALF_PI : 0.0f;
+    const float ux = cosf(angle);
+    const float uy = sinf(angle);
+    if (t < kFallMs) {
+      const float u = t / kFallMs;
+      const float startY = max(-10.0f, cy - 58.0f);
+      const float y = startY + (cy - startY) * (u * u);
+      const float wobble = sinf(u * PI * 2.0f + static_cast<float>(h & 0x0F)) * 2.5f * (1.0f - u);
+      const float radius = 4.0f + 1.8f * u;
+      const float px = cx + wobble;
+      face.fillCircle(static_cast<int>(lroundf(px)), static_cast<int>(lroundf(y)),
+                      static_cast<int>(lroundf(radius)), TFT_WHITE);
+      const int tailRadius = static_cast<int>(lroundf(radius * 0.55f));
+      if (tailRadius >= 1 && u > 0.15f) {
+        face.fillCircle(static_cast<int>(lroundf(px)),
+                        static_cast<int>(lroundf(y - radius * 1.7f)), tailRadius, TFT_WHITE);
+      }
+    } else if (t < kFallMs + kFormMs) {
+      const float u = (t - kFallMs) / kFormMs;
+      const float spring = easeOutBack(u);
+      const float scale = 0.3f + 0.7f * spring;
+      const float lengthFactor = 0.25f + 0.75f * spring;
+      drawPointedBar(cx, cy, length * lengthFactor, ux, uy, scale);
+      if (u < 0.35f) {
+        const float dropFade = 1.0f - u / 0.35f;
+        face.fillCircle(static_cast<int>(lroundf(cx)), static_cast<int>(lroundf(cy)),
+                        static_cast<int>(lroundf(2.0f + 3.5f * dropFade)), TFT_WHITE);
+      }
+    } else {
+      drawPointedBar(cx, cy, length, ux, uy);
+    }
+  }
+}
+
+// «Резинка»: сегменты упруго перетекают из старых позиций в новые и фиксируются.
+void drawElasticDigit(int x, int oldDigit, int newDigit, int position, float elapsedMs) {
+  const uint8_t oldMask = segments[oldDigit];
+  const uint8_t newMask = segments[newDigit];
+  if (oldDigit == newDigit) {
+    drawMask(x, 0, newMask);
+    return;
+  }
+  constexpr float kElasticMs = 540.0f;
+  constexpr float kDroopMs = 480.0f;
+  if (elapsedMs <= 0.0f) {
+    drawMask(x, 0, oldMask);
+    return;
+  }
+  if (elapsedMs >= kElasticMs + 24.0f) {
+    drawMask(x, 0, newMask);
+    return;
+  }
+  const uint8_t oldOnly = oldMask & ~newMask;
+  const uint8_t newOnly = newMask & ~oldMask;
+  const uint8_t shared = oldMask & newMask;
+
+  int sourceForNew[7];
+  bool oldUsed[7] = {};
+  for (int i = 0; i < 7; ++i) sourceForNew[i] = -1;
+  for (int i = 0; i < 7; ++i) {
+    if (!(newOnly & (1 << i))) continue;
+    int best = -1;
+    int bestDistance = INT_MAX;
+    const int targetX = shapes[i].x + shapes[i].width / 2;
+    const int targetY = shapes[i].y + shapes[i].height / 2;
+    for (int j = 0; j < 7; ++j) {
+      if (!(oldOnly & (1 << j)) || oldUsed[j]) continue;
+      const int dx = targetX - (shapes[j].x + shapes[j].width / 2);
+      const int dy = targetY - (shapes[j].y + shapes[j].height / 2);
+      const int distance = dx * dx + dy * dy;
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = j;
+      }
+    }
+    if (best >= 0) {
+      sourceForNew[i] = best;
+      oldUsed[best] = true;
+    }
+  }
+
+  const float digitCenterX = x + 32.0f;
+  const float digitCenterY = 75.0f;
+
+  for (int i = 0; i < 7; ++i) {
+    if (!(shared & (1 << i))) continue;
+    const Segment &seg = shapes[i];
+    const float h = static_cast<float>(glitchHash(position * 8 + i, 401) & 0xFF) / 255.0f;
+    const float t = elapsedMs - h * 18.0f;
+    if (t <= 0.0f) {
+      drawSegment(x + seg.x, seg.y, seg);
+      continue;
+    }
+    const float u = clamp01(t / 420.0f);
+    const bool vertical = seg.height > seg.width;
+    const float cx = x + seg.x + seg.width / 2.0f;
+    const float cy = seg.y + seg.height / 2.0f;
+    const float length = max(seg.width, seg.height);
+    const float angle = vertical ? HALF_PI : 0.0f;
+    const float wave = sinf(u * PI * 3.0f) * (1.0f - u) * 3.0f;
+    const float scale = 1.0f + 0.08f * sinf(u * PI * 4.0f) * (1.0f - u);
+    drawPointedBar(cx + (vertical ? wave : 0.0f), cy + (vertical ? 0.0f : wave),
+                   length, cosf(angle), sinf(angle), scale);
+  }
+
+  for (int i = 0; i < 7; ++i) {
+    if (!(newOnly & (1 << i))) continue;
+    const Segment &target = shapes[i];
+    const uint32_t h = glitchHash(position * 8 + i, 419);
+    const float t = elapsedMs - static_cast<float>((h >> 24) & 3) * 6.0f;
+    if (t <= 0.0f) continue;
+    const float endCx = x + target.x + target.width / 2.0f;
+    const float endCy = target.y + target.height / 2.0f;
+    const float endLen = max(target.width, target.height);
+    const float endAngle = target.height > target.width ? HALF_PI : 0.0f;
+    const int sourceIndex = sourceForNew[i];
+    if (sourceIndex >= 0) {
+      const Segment &start = shapes[sourceIndex];
+      const float startCx = x + start.x + start.width / 2.0f;
+      const float startCy = start.y + start.height / 2.0f;
+      const float startLen = max(start.width, start.height);
+      const float startAngle = start.height > start.width ? HALF_PI : 0.0f;
+      const float u = clamp01(t / kElasticMs);
+      const float spring = easeOutBack(u);
+      const float cx = startCx + (endCx - startCx) * spring;
+      const float cy = startCy + (endCy - startCy) * spring;
+      const float angle = startAngle + (endAngle - startAngle) * spring;
+      const float stretchWave = sinf(u * PI);
+      const float length = (startLen + (endLen - startLen) * spring) * (1.0f + 0.38f * stretchWave);
+      const float scale = 1.0f - 0.18f * stretchWave;
+      const float dx = endCx - startCx;
+      const float dy = endCy - startCy;
+      const float distance = sqrtf(dx * dx + dy * dy);
+      float nx = 0.0f;
+      float ny = 0.0f;
+      if (distance > 0.001f) {
+        nx = -dy / distance;
+        ny = dx / distance;
+      }
+      const float wobble = sinf(u * PI * 3.0f) * (1.0f - u) * 6.0f;
+      drawPointedBar(cx + nx * wobble, cy + ny * wobble, length,
+                     cosf(angle), sinf(angle), scale);
+    } else {
+      const float u = clamp01(t / 430.0f);
+      const float spring = easeOutBack(u);
+      if (spring <= 0.06f) continue;
+      const float reached = clamp01(spring);
+      const float cx = digitCenterX + (endCx - digitCenterX) * reached;
+      const float cy = digitCenterY + (endCy - digitCenterY) * reached;
+      const float length = endLen * (0.35f + 0.65f * reached);
+      const float scale = 0.35f + 0.65f * min(1.0f, spring);
+      drawPointedBar(cx, cy, length, cosf(endAngle), sinf(endAngle), scale);
+    }
+  }
+
+  for (int i = 0; i < 7; ++i) {
+    if (!(oldOnly & (1 << i)) || oldUsed[i]) continue;
+    const Segment &seg = shapes[i];
+    const uint32_t h = glitchHash(position * 8 + i, 431);
+    const float t = elapsedMs - static_cast<float>((h >> 24) & 3) * 6.0f;
+    if (t <= 0.0f) {
+      drawSegment(x + seg.x, seg.y, seg);
+      continue;
+    }
+    const float u = clamp01(t / kDroopMs);
+    const float scale = 1.0f - easeInOut(u);
+    if (scale <= 0.06f) continue;
+    const bool vertical = seg.height > seg.width;
+    const float cx = x + seg.x + seg.width / 2.0f;
+    const float cy = seg.y + seg.height / 2.0f + 34.0f * u * u;
+    const float angle = vertical ? HALF_PI : 0.0f;
+    drawPointedBar(cx, cy, max(seg.width, seg.height), cosf(angle), sinf(angle), scale);
+  }
+}
+
+void drawMinuteDigit(MinuteAnimation animation, int x, int oldDigit, int newDigit,
+                     int position, float elapsedMs) {
+  const float staggered = elapsedMs - position * kMinuteStaggerMs;
+  switch (animation) {
+    case MinuteAnimation::Magnetic:
+      drawMagneticDigit(x, oldDigit, newDigit, position, staggered);
+      break;
+    case MinuteAnimation::Flip:
+      drawFlipDigit(x, oldDigit, newDigit, staggered);
+      break;
+    case MinuteAnimation::Reel:
+      drawReelDigit(x, oldDigit, newDigit, staggered);
+      break;
+    case MinuteAnimation::Scanner:
+      drawScannerDigit(x, oldDigit, newDigit, elapsedMs);
+      break;
+    case MinuteAnimation::Drops:
+      drawDropsDigit(x, oldDigit, newDigit, position, staggered);
+      break;
+    case MinuteAnimation::Elastic:
+      drawElasticDigit(x, oldDigit, newDigit, position, staggered);
+      break;
   }
 }
 
@@ -758,6 +1183,9 @@ void updateClock() {
                        minuteKey == lastRenderedMinute + 1;
     transitionStartedMs = nowMs;
     lastRenderedMinute = minuteKey;
+    if (minuteTransition) {
+      chooseMinuteAnimation();
+    }
   }
   const bool colonVisible = valid && (localTime.tm_sec % 2 == 0);
   const uint32_t elapsed = nowMs - transitionStartedMs;
@@ -767,10 +1195,16 @@ void updateClock() {
     face.setViewport(0, 0, kScreenWidth, kFaceHeight);
     face.fillRect(0, 0, kScreenWidth, kFaceHeight, TFT_BLACK);
     for (int i = 0; i < 4; ++i) {
-      const float digitElapsed = static_cast<float>(elapsed) - i * kMinuteStaggerMs;
-      drawTransitionDigit(digitX[i], digitAt(previous, i), digitAt(next, i), i, digitElapsed);
+      if (activeMinuteAnimation == MinuteAnimation::Reel) {
+        face.setViewport(digitX[i] - 3, 0, 70, kFaceHeight);
+      }
+      drawMinuteDigit(activeMinuteAnimation, digitX[i], digitAt(previous, i),
+                      digitAt(next, i), i, static_cast<float>(elapsed));
     }
     face.resetViewport();
+    if (activeMinuteAnimation == MinuteAnimation::Scanner) {
+      drawScannerBeam(static_cast<float>(elapsed));
+    }
     if (colonVisible) {
       face.fillCircle(160, 53, 6, TFT_WHITE);
       face.fillCircle(160, 97, 6, TFT_WHITE);
